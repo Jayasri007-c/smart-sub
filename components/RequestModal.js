@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
+import { getAuthHeaders } from "@/lib/auth";
 import {
   checkTwoHourCutoff,
   computeDynamicExpiry,
@@ -124,7 +125,8 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
           start_period: String(startPeriod),
           duration: String(duration),
         });
-        const res = await fetch(`/api/match?${params.toString()}`);
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/match?${params.toString()}`, { headers });
         const data = await res.json();
 
         if (!active) return;
@@ -267,6 +269,7 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
         (_, idx) => startPeriod + idx
       );
 
+      const headers = await getAuthHeaders();
       const results = await Promise.all(
         periods.map(async (p) => {
           const params = new URLSearchParams({
@@ -275,7 +278,9 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
             start_period: String(p),
             duration: "1",
           });
-          const res = await fetch(`/api/match?${params.toString()}`);
+          const res = await fetch(`/api/match?${params.toString()}`, {
+            headers,
+          });
           const data = await res.json();
           const list = data.ok ? data.matches || [] : [];
           return {

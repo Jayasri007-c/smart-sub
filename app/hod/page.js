@@ -1,10 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import { supabase } from "@/lib/supabaseClient";
-import { getDashboardPath, useSessionUser } from "@/lib/auth";
+import { getAuthHeaders, useVerifiedSession } from "@/lib/auth";
 import {
   formatPeriodRange,
   formatPeriodTime,
@@ -65,8 +64,7 @@ function statusBadgeClass(status) {
 }
 
 export default function HodDashboardPage() {
-  const router = useRouter();
-  const user = useSessionUser();
+  const { user, loading: authLoading } = useVerifiedSession("hod");
 
   const [filter, setFilter] = useState("escalated");
   const [assignSelections, setAssignSelections] = useState({});
@@ -88,14 +86,6 @@ export default function HodDashboardPage() {
     dbError: "",
     realtimeStatus: "connecting",
   });
-
-  useEffect(() => {
-    if (user === null) {
-      router.replace("/login");
-    } else if (user && user.role !== "hod") {
-      router.replace(getDashboardPath(user.role));
-    }
-  }, [user, router]);
 
   const loadDashboard = useCallback(
     async ({ silent = false } = {}) => {
@@ -300,7 +290,8 @@ export default function HodDashboardPage() {
         start_period: String(req.start_period),
         duration: String(req.duration || 1),
       });
-      const res = await fetch(`/api/match?${params.toString()}`);
+      const headers = await getAuthHeaders();
+      const res = await fetch(`/api/match?${params.toString()}`, { headers });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         setToast({
@@ -539,6 +530,17 @@ export default function HodDashboardPage() {
       ...prev,
       [facultyId]: !prev[facultyId],
     }));
+  }
+
+  if (authLoading || !user) {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        <Navbar />
+        <main className="mx-auto max-w-6xl px-4 py-12 text-center text-sm text-slate-500">
+          Verifying session...
+        </main>
+      </div>
+    );
   }
 
   return (

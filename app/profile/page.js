@@ -1,14 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import { supabase } from "@/lib/supabaseClient";
-import { getRoleLabel, useSessionUser } from "@/lib/auth";
+import { getRoleLabel, useVerifiedSession } from "@/lib/auth";
 
 export default function ProfilePage() {
-  const router = useRouter();
-  const sessionUser = useSessionUser();
+  const { user: sessionUser, loading: authLoading } = useVerifiedSession();
 
   const [profileState, setProfileState] = useState({
     loadedForId: null,
@@ -18,11 +16,62 @@ export default function ProfilePage() {
     dbError: "",
   });
 
-  useEffect(() => {
-    if (sessionUser === null) {
-      router.replace("/login");
+  // Change Password form state
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [pwSubmitting, setPwSubmitting] = useState(false);
+  const [pwToast, setPwToast] = useState(null);
+
+  async function handleChangePassword(event) {
+    event.preventDefault();
+    setPwToast(null);
+
+    if (newPassword.length < 6) {
+      setPwToast({
+        type: "error",
+        message: "Password must be at least 6 characters long.",
+      });
+      return;
     }
-  }, [sessionUser, router]);
+
+    if (newPassword !== confirmPassword) {
+      setPwToast({
+        type: "error",
+        message: "New password and confirmation do not match.",
+      });
+      return;
+    }
+
+    setPwSubmitting(true);
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+
+      if (error) {
+        setPwToast({
+          type: "error",
+          message: error.message || "Unable to update password.",
+        });
+        return;
+      }
+
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwToast({
+        type: "success",
+        message: "Password updated successfully.",
+      });
+    } catch {
+      setPwToast({
+        type: "error",
+        message: "Unable to reach authentication service. Please try again.",
+      });
+    } finally {
+      setPwSubmitting(false);
+    }
+  }
 
   useEffect(() => {
     if (!sessionUser) return;
@@ -144,12 +193,12 @@ export default function ProfilePage() {
     };
   }, [sessionUser]);
 
-  if (!sessionUser) {
+  if (authLoading || !sessionUser) {
     return (
       <div className="min-h-screen bg-slate-50">
         <Navbar />
         <main className="mx-auto max-w-4xl px-4 py-12 text-center text-sm text-slate-500">
-          Loading profile...
+          Verifying session...
         </main>
       </div>
     );
@@ -412,6 +461,136 @@ export default function ProfilePage() {
                 </dl>
               </section>
             )}
+
+            {/* Change Password Card (all roles) */}
+            <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+              <h2 className="text-lg font-semibold text-slate-900">
+                Change Password
+              </h2>
+              <p className="mt-1 text-sm text-slate-500">
+                Update your Supabase Auth password anytime.
+              </p>
+
+              <form
+                onSubmit={handleChangePassword}
+                className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2"
+              >
+                <div>
+                  <label
+                    htmlFor="new-password"
+                    className="block text-xs font-semibold tracking-wider text-slate-600 uppercase"
+                  >
+                    New Password
+                  </label>
+                  <div className="relative mt-1">
+                    <input
+                      id="new-password"
+                      type={showNewPassword ? "text" : "password"}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Minimum 6 characters"
+                      className="block w-full rounded-lg border border-slate-300 py-2 pr-10 pl-3 text-sm text-slate-900 outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((prev) => !prev)}
+                      aria-label={
+                        showNewPassword ? "Hide password" : "Show password"
+                      }
+                      className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 transition hover:text-slate-600 cursor-pointer"
+                    >
+                      {showNewPassword ? (
+                        <svg
+                          className="h-4 w-4"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          strokeWidth="1.8"
+                          stroke="currentColor"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88"
+                          />
+                        </svg>
+                      ) : (
+                        <svg
+                          className="h-4 w-4"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          strokeWidth="1.8"
+                          stroke="currentColor"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z"
+                          />
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                          />
+                        </svg>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="confirm-password"
+                    className="block text-xs font-semibold tracking-wider text-slate-600 uppercase"
+                  >
+                    Confirm Password
+                  </label>
+                  <input
+                    id="confirm-password"
+                    type={showNewPassword ? "text" : "password"}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter new password"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200"
+                  />
+                </div>
+
+                {pwToast && (
+                  <div
+                    role={pwToast.type === "error" ? "alert" : "status"}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm sm:col-span-2 ${
+                      pwToast.type === "error"
+                        ? "border-red-200 bg-red-50 text-red-700"
+                        : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    }`}
+                  >
+                    <span>{pwToast.message}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPwToast(null)}
+                      className="text-xs font-semibold opacity-80 hover:opacity-100 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    disabled={pwSubmitting}
+                    className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+                  >
+                    {pwSubmitting ? "Updating..." : "Update Password"}
+                  </button>
+                </div>
+              </form>
+            </section>
           </div>
         )}
       </main>

@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import TimetableGrid from "@/components/TimetableGrid";
 import AvailabilityManager from "@/components/AvailabilityManager";
@@ -9,7 +8,7 @@ import RequestModal from "@/components/RequestModal";
 import LeaveModal from "@/components/LeaveModal";
 import NotificationFeed from "@/components/NotificationFeed";
 import { supabase } from "@/lib/supabaseClient";
-import { getDashboardPath, useSessionUser } from "@/lib/auth";
+import { useVerifiedSession } from "@/lib/auth";
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 
@@ -91,8 +90,7 @@ function formatCreditBadge(balance) {
 }
 
 export default function FacultyDashboardPage() {
-  const router = useRouter();
-  const user = useSessionUser();
+  const { user, loading: authLoading } = useVerifiedSession("faculty");
 
   const [weekOffset, setWeekOffset] = useState(0);
   const [weekInfo, setWeekInfo] = useState(null);
@@ -118,14 +116,6 @@ export default function FacultyDashboardPage() {
     dbError: "",
     realtimeStatus: "connecting",
   });
-
-  useEffect(() => {
-    if (user === null) {
-      router.replace("/login");
-    } else if (user && user.role !== "faculty") {
-      router.replace(getDashboardPath(user.role));
-    }
-  }, [user, router]);
 
   const loadDashboard = useCallback(
     async ({ silent = false } = {}) => {
@@ -367,6 +357,17 @@ export default function FacultyDashboardPage() {
   }
 
   const creditBadge = formatCreditBadge(dataState.creditBalance);
+
+  if (authLoading || !user) {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        <Navbar />
+        <main className="mx-auto max-w-6xl px-4 py-12 text-center text-sm text-slate-500">
+          Verifying session...
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50">

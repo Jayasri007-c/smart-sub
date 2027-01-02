@@ -112,7 +112,7 @@ VALUES
   (
     '00000000-0000-4000-8000-000000000001',
     'Dr. Lakshmi Narayana',
-    'hod.cse@svecw.edu.in',
+    'hodcsetrial@gmail.com',
     'hod',
     'CSE',
     ARRAY['DBMS', 'Compiler Design'],
@@ -124,7 +124,7 @@ VALUES
   (
     '00000000-0000-4000-8000-000000000011',
     'Dr. Anitha Reddy',
-    'anitha.reddy@svecw.edu.in',
+    'anitha.csetrial@gmail.com',
     'faculty',
     'CSE',
     ARRAY['DBMS', 'Data Structures', 'DBMS Lab'],
@@ -135,7 +135,7 @@ VALUES
   (
     '00000000-0000-4000-8000-000000000012',
     'Prof. Srinivas Rao',
-    'srinivas.rao@svecw.edu.in',
+    'srinivas.csetrial@gmail.com',
     'faculty',
     'CSE',
     ARRAY['Operating Systems', 'Computer Networks', 'DBMS'],
@@ -146,7 +146,7 @@ VALUES
   (
     '00000000-0000-4000-8000-000000000013',
     'Ms. Padmavathi Devi',
-    'padmavathi.devi@svecw.edu.in',
+    'padmavathi.demo@svecw.edu.in',
     'faculty',
     'CSE',
     ARRAY['Software Engineering', 'Web Technologies', 'DBMS Lab'],
@@ -157,7 +157,7 @@ VALUES
   (
     '00000000-0000-4000-8000-000000000014',
     'Mr. Karthik Varma',
-    'karthik.varma@svecw.edu.in',
+    'karthik.csetrial@gmail.com',
     'faculty',
     'CSE',
     ARRAY['Data Structures', 'Design & Analysis of Algorithms', 'Operating Systems'],
@@ -167,8 +167,8 @@ VALUES
   ),
   (
     '00000000-0000-4000-8000-000000000015',
-    'Ms. Kavitha Kumari',
-    'kavitha.kumari@svecw.edu.in',
+    'Dr. Ramesh Babu',
+    'ramesh.demo@svecw.edu.in',
     'faculty',
     'CSE',
     ARRAY['Computer Networks', 'Discrete Mathematics', 'Web Technologies'],
@@ -176,27 +176,27 @@ VALUES
     NULL,
     0
   ),
-  -- Students (2nd Year CSE-A and 2nd Year CSE-B)
+  -- Students (2nd Year CSE-A)
   (
     '00000000-0000-4000-8000-000000000021',
-    'Harika Mandava',
-    '24b01a0501@svecw.edu.in',
+    'Student 24B01A05F2',
+    '24b01a05f2@svecw.edu.in',
     'student',
     'CSE',
     NULL,
     '2nd Year CSE-A',
-    '24B01A0501',
+    '24B01A05F2',
     0
   ),
   (
     '00000000-0000-4000-8000-000000000022',
-    'Meghana Polisetty',
-    '24b01a0565@svecw.edu.in',
+    'Student 24B01A05F3',
+    '24b01a05f3@svecw.edu.in',
     'student',
     'CSE',
     NULL,
-    '2nd Year CSE-B',
-    '24B01A0565',
+    '2nd Year CSE-A',
+    '24B01A05F3',
     0
   )
 ON CONFLICT (id) DO NOTHING;

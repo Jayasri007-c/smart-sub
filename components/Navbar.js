@@ -2,10 +2,12 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { supabase } from "@/lib/supabaseClient";
 import {
   clearStoredUser,
   getDashboardPath,
   getRoleLabel,
+  SESSION_KEY,
   useSessionUser,
 } from "@/lib/auth";
 
@@ -23,8 +25,16 @@ export default function Navbar() {
   const dashboardHref = user ? getDashboardPath(user.role) : "/login";
 
   async function handleLogout() {
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Proceed with local cleanup even if remote sign-out fails
+    }
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(SESSION_KEY);
+    }
     await clearStoredUser();
-    router.push("/login");
+    router.replace("/login");
   }
 
   return (

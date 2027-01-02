@@ -1,11 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import TimetableGrid from "@/components/TimetableGrid";
 import { supabase } from "@/lib/supabaseClient";
-import { getDashboardPath, useSessionUser } from "@/lib/auth";
+import { useVerifiedSession } from "@/lib/auth";
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 
@@ -60,8 +59,7 @@ function buildWeekInfo(weekOffset) {
 }
 
 export default function StudentDashboardPage() {
-  const router = useRouter();
-  const user = useSessionUser();
+  const { user, loading: authLoading } = useVerifiedSession("student");
 
   const [weekOffset, setWeekOffset] = useState(0);
   const [weekInfo, setWeekInfo] = useState(null);
@@ -81,14 +79,6 @@ export default function StudentDashboardPage() {
     dbError: "",
     realtimeStatus: "connecting",
   });
-
-  useEffect(() => {
-    if (user === null) {
-      router.replace("/login");
-    } else if (user && user.role !== "student") {
-      router.replace(getDashboardPath(user.role));
-    }
-  }, [user, router]);
 
   const loadSchedule = useCallback(
     async ({ silent = false } = {}) => {
@@ -253,6 +243,17 @@ export default function StudentDashboardPage() {
   }, [user, loadSchedule]);
 
   const activeSubCount = dataState.substitutions.length;
+
+  if (authLoading || !user) {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        <Navbar />
+        <main className="mx-auto max-w-6xl px-4 py-12 text-center text-sm text-slate-500">
+          Verifying session...
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50">

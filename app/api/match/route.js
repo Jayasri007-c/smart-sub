@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { supabase } from "@/lib/supabaseClient";
+import { createClient } from "@supabase/supabase-js";
+import { supabaseAdmin } from "@/lib/supabaseAdmin";
 import { rankEligibleFaculty } from "@/lib/scoring";
 
 const UUID_REGEX =
@@ -36,61 +37,143 @@ function parsePositiveInt(rawValue, label, min, max) {
 }
 
 export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const timetableId = searchParams.get("timetable_id")?.trim() || "";
-  const dateStr = searchParams.get("date")?.trim() || "";
-  const rawStartPeriod = searchParams.get("start_period");
-  const rawDuration = searchParams.get("duration");
-
-  // Validate required params
-  if (!timetableId) {
+  // 1. Require valid Supabase Auth Bearer token
+  const authHeader = request.headers.get("authorization") || "";
+  if (!authHeader.startsWith("Bearer ")) {
     return NextResponse.json(
-      { ok: false, error: "Missing required query param: timetable_id" },
-      { status: 400 }
-    );
-  }
-  if (!UUID_REGEX.test(timetableId)) {
-    return NextResponse.json(
-      { ok: false, error: "Invalid timetable_id UUID format." },
-      { status: 400 }
-    );
-  }
-  if (!dateStr) {
-    return NextResponse.json(
-      { ok: false, error: "Missing required query param: date (YYYY-MM-DD)" },
-      { status: 400 }
+      { ok: false, error: "Unauthorized: missing bearer token." },
+      { status: 401 }
     );
   }
 
-  const parsedDate = parseValidDate(dateStr);
-  if (!parsedDate) {
+  const accessToken = authHeader.slice("Bearer ".length).trim();
+  if (!accessToken) {
     return NextResponse.json(
-      { ok: false, error: "Invalid date. Expected real calendar date YYYY-MM-DD." },
-      { status: 400 }
+      { ok: false, error: "Unauthorized: empty bearer token." },
+      { status: 401 }
     );
   }
 
-  const startOverride = parsePositiveInt(rawStartPeriod, "start_period", 1, 8);
-  if (startOverride.error) {
-    return NextResponse.json(
-      { ok: false, error: startOverride.error },
-      { status: 400 }
-    );
-  }
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  const durationOverride = parsePositiveInt(rawDuration, "duration", 1, 8);
-  if (durationOverride.error) {
-    return NextResponse.json(
-      { ok: false, error: durationOverride.error },
-      { status: 400 }
-    );
-  }
-
-  const dayOfWeek = parsedDate.toLocaleDateString("en-US", { weekday: "long" });
+  const authedSupabase = createClient(supabaseUrl, supabaseAnonKey, {
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  });
 
   try {
-    // 1. Fetch target timetable row
-    const { data: targetSlot, error: slotError } = await supabase
+    const {
+      data: { user: authUser },
+      error: authError,
+    } = await authedSupabase.auth.getUser(accessToken);
+
+    if (authError || !authUser?.email) {
+      return NextResponse.json(
+        { ok: false, error: "Unauthorized: invalid or expired session." },
+        { status: 401 }
+      );
+    }
+
+    // 2. Verify caller exists in public.users with role faculty or hod
+    const { data: caller, error: callerError } = await authedSupabase
+      .from("users")
+      .select("id, role, department")
+      .eq("email", authUser.email.toLowerCase())
+      .maybeSingle();
+
+    if (callerError) {
+      return NextResponse.json(
+        { ok: false, error: callerError.message },
+        { status: 500 }
+      );
+    }
+
+    if (!caller) {
+      return NextResponse.json(
+        { ok: false, error: "Unauthorized: user profile not found." },
+        { status: 401 }
+      );
+    }
+
+    if (caller.role !== "faculty" && caller.role !== "hod") {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Forbidden: only faculty and HOD accounts can access matching.",
+        },
+        { status: 403 }
+      );
+    }
+
+    // 3. Validate query params
+    const { searchParams } = new URL(request.url);
+    const timetableId = searchParams.get("timetable_id")?.trim() || "";
+    const dateStr = searchParams.get("date")?.trim() || "";
+    const rawStartPeriod = searchParams.get("start_period");
+    const rawDuration = searchParams.get("duration");
+
+    if (!timetableId) {
+      return NextResponse.json(
+        { ok: false, error: "Missing required query param: timetable_id" },
+        { status: 400 }
+      );
+    }
+    if (!UUID_REGEX.test(timetableId)) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid timetable_id UUID format." },
+        { status: 400 }
+      );
+    }
+    if (!dateStr) {
+      return NextResponse.json(
+        { ok: false, error: "Missing required query param: date (YYYY-MM-DD)" },
+        { status: 400 }
+      );
+    }
+
+    const parsedDate = parseValidDate(dateStr);
+    if (!parsedDate) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Invalid date. Expected real calendar date YYYY-MM-DD.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const startOverride = parsePositiveInt(
+      rawStartPeriod,
+      "start_period",
+      1,
+      8
+    );
+    if (startOverride.error) {
+      return NextResponse.json(
+        { ok: false, error: startOverride.error },
+        { status: 400 }
+      );
+    }
+
+    const durationOverride = parsePositiveInt(rawDuration, "duration", 1, 8);
+    if (durationOverride.error) {
+      return NextResponse.json(
+        { ok: false, error: durationOverride.error },
+        { status: 400 }
+      );
+    }
+
+    const dayOfWeek = parsedDate.toLocaleDateString("en-US", {
+      weekday: "long",
+    });
+
+    // 4. Fetch target timetable row & cross-faculty scheduling data via supabaseAdmin
+    //    (caller JWT + faculty/hod role already verified above)
+    const { data: targetSlot, error: slotError } = await supabaseAdmin
       .from("timetables")
       .select(
         "id, faculty_id, day_of_week, start_period, duration, block_id, subject, section, room"
@@ -127,28 +210,28 @@ export async function GET(request) {
       );
     }
 
-    // 2. Fetch all required scheduling data in parallel
+    // 5. Fetch all required scheduling data in parallel using supabaseAdmin
     const [facultyRes, timetablesRes, leavesRes, unavailRes, acceptedSubsRes] =
       await Promise.all([
-        supabase
+        supabaseAdmin
           .from("users")
           .select("id, name, email, role, department, subjects, credit_balance")
           .eq("role", "faculty"),
-        supabase
+        supabaseAdmin
           .from("timetables")
           .select("id, faculty_id, day_of_week, start_period, duration")
           .eq("day_of_week", dayOfWeek),
-        supabase
+        supabaseAdmin
           .from("leaves")
           .select("id, faculty_id, start_date, end_date, status")
           .lte("start_date", dateStr)
           .gte("end_date", dateStr)
           .in("status", ["approved", "pending"]),
-        supabase
+        supabaseAdmin
           .from("unavailability")
           .select("id, faculty_id, date, period")
           .eq("date", dateStr),
-        supabase
+        supabaseAdmin
           .from("substitution_requests")
           .select("id, substitute_id, date, start_period, duration, status")
           .eq("date", dateStr)
@@ -173,7 +256,7 @@ export async function GET(request) {
     const requester = facultyList.find((f) => f.id === targetSlot.faculty_id);
     const department = requester?.department || "";
 
-    // 3. Rank eligible faculty
+    // 6. Rank eligible faculty
     const matches = rankEligibleFaculty({
       facultyList,
       timetables: timetablesRes.data || [],

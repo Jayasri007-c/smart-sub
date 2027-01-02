@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { supabase } from "@/lib/supabaseClient";
+import { supabaseAdmin } from "@/lib/supabaseAdmin";
 import { checkTwoHourCutoff } from "@/lib/periodTimes";
 
 const NINETY_MINUTES = 90;
@@ -22,7 +22,7 @@ async function runEscalation(request) {
 
   try {
     // Query all pending direct/swap requests whose dynamic expires_at has elapsed
-    const { data: expiredRequests, error: queryError } = await supabase
+    const { data: expiredRequests, error: queryError } = await supabaseAdmin
       .from("substitution_requests")
       .select(
         "id, requester_id, substitute_id, date, start_period, duration, mode, status, expires_at"
@@ -66,7 +66,7 @@ async function runEscalation(request) {
 
     if (toBroadcastIds.length > 0) {
       updatePromises.push(
-        supabase
+        supabaseAdmin
           .from("substitution_requests")
           .update({
             status: "pending",
@@ -81,7 +81,7 @@ async function runEscalation(request) {
 
     if (toEscalateIds.length > 0) {
       updatePromises.push(
-        supabase
+        supabaseAdmin
           .from("substitution_requests")
           .update({
             status: "escalated",
