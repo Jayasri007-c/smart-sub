@@ -173,6 +173,10 @@ export default function TimetableGrid({
                       cell;
                     const isCovering = Boolean(entry.is_covering);
                     const isSubstituted = Boolean(substitution) && !isCovering;
+                    const isSwap = isSubstituted && substitution?.mode === "swap";
+                    const swapSubject = substitution?.swap_subject || null;
+                    const displayedSubject =
+                      isSwap && swapSubject ? swapSubject : entry.subject;
                     const originalFaculty =
                       entry.faculty_name || "Assigned Faculty";
                     const substituteFaculty =
@@ -186,11 +190,13 @@ export default function TimetableGrid({
 
                     const cellStyles = isCovering
                       ? "border-emerald-300 bg-emerald-50/90 hover:border-emerald-400"
-                      : isSubstituted
-                        ? "border-amber-300 bg-amber-50/90 hover:border-amber-400"
-                        : isLab
-                          ? "border-indigo-200 bg-indigo-50/80 hover:border-indigo-300"
-                          : "border-slate-200 bg-slate-50/80 hover:border-slate-300";
+                      : isSwap
+                        ? "border-purple-300 bg-purple-50/90 hover:border-purple-400"
+                        : isSubstituted
+                          ? "border-amber-300 bg-amber-50/90 hover:border-amber-400"
+                          : isLab
+                            ? "border-indigo-200 bg-indigo-50/80 hover:border-indigo-300"
+                            : "border-slate-200 bg-slate-50/80 hover:border-slate-300";
 
                     const slotPayload = {
                       ...entry,
@@ -209,8 +215,14 @@ export default function TimetableGrid({
                             </span>
                           )}
                           {isSubstituted && (
-                            <span className="inline-flex items-center rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-amber-900 uppercase">
-                              Substituted
+                            <span
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase ${
+                                isSwap
+                                  ? "bg-purple-200/80 text-purple-900"
+                                  : "bg-amber-200/80 text-amber-900"
+                              }`}
+                            >
+                              {isSwap ? "Swapped" : "Substituted"}
                             </span>
                           )}
                           {isLab && (
@@ -224,14 +236,16 @@ export default function TimetableGrid({
                         </div>
 
                         <div className="mt-1.5 text-sm font-semibold leading-snug text-slate-900">
-                          {entry.subject}
+                          {viewMode === "student" ? displayedSubject : entry.subject}
                         </div>
 
                         <div
                           className={`mt-1 text-xs font-medium ${
-                            isSubstituted && viewMode === "student"
-                              ? "text-amber-900"
-                              : "text-slate-600"
+                            isSwap && viewMode === "student"
+                              ? "text-purple-900"
+                              : isSubstituted && viewMode === "student"
+                                ? "text-amber-900"
+                                : "text-slate-600"
                           }`}
                         >
                           {primarySubtitle}
@@ -244,14 +258,26 @@ export default function TimetableGrid({
                         )}
 
                         {isSubstituted && viewMode === "student" && (
-                          <div className="mt-0.5 text-[11px] text-amber-700">
-                            Covering for {originalFaculty}
+                          <div
+                            className={`mt-0.5 text-[11px] ${
+                              isSwap ? "text-purple-700" : "text-amber-700"
+                            }`}
+                          >
+                            {isSwap
+                              ? `Swapped from ${entry.subject} (${originalFaculty})`
+                              : `Covering for ${originalFaculty}`}
                           </div>
                         )}
 
                         {isSubstituted && viewMode === "faculty" && (
-                          <div className="mt-0.5 text-[11px] text-amber-800">
-                            Sub: {substituteFaculty}
+                          <div
+                            className={`mt-0.5 text-[11px] ${
+                              isSwap ? "text-purple-800" : "text-amber-800"
+                            }`}
+                          >
+                            {isSwap
+                              ? `Swap: ${swapSubject || "Class"} (${substituteFaculty})`
+                              : `Sub: ${substituteFaculty}`}
                           </div>
                         )}
 

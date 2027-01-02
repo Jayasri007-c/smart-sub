@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Navbar from "@/components/Navbar";
 import TimetableGrid from "@/components/TimetableGrid";
 import { supabase } from "@/lib/supabaseClient";
-import { useVerifiedSession } from "@/lib/auth";
+import { getAuthHeaders, useVerifiedSession } from "@/lib/auth";
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
 
@@ -89,103 +89,33 @@ export default function StudentDashboardPage() {
       }
 
       try {
-        // 1. Fetch latest student section from Supabase users
-        const { data: studentRow, error: studentError } = await supabase
-          .from("users")
-          .select("id, section")
-          .eq("id", user.id)
-          .maybeSingle();
+        const params = new URLSearchParams({
+          start: weekInfo.startIso,
+          end: weekInfo.endIso,
+        });
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/student/schedule?${params.toString()}`, {
+          headers,
+        });
+        const data = await res.json();
 
-        const section = studentRow?.section || user.section || "";
-
-        if (studentError) {
+        if (!res.ok || !data.ok) {
           setDataState((prev) => ({
             ...prev,
             loading: false,
-            section,
-            dbError: studentError.message,
+            section: user.section || "",
+            dbError: data.error || "Unable to load your timetable.",
           }));
           return;
-        }
-
-        if (!section) {
-          setDataState((prev) => ({
-            ...prev,
-            loading: false,
-            section: "",
-            entries: [],
-            substitutions: [],
-            dbError: "No section is assigned to your student record yet.",
-          }));
-          return;
-        }
-
-        // 2. Fetch timetables for this section + user names map for faculty/substitute display
-        const [timetablesRes, usersRes] = await Promise.all([
-          supabase
-            .from("timetables")
-            .select(
-              "id, faculty_id, day_of_week, start_period, duration, block_id, subject, section, room"
-            )
-            .eq("section", section)
-            .order("start_period", { ascending: true }),
-          supabase.from("users").select("id, name"),
-        ]);
-
-        if (timetablesRes.error) {
-          setDataState((prev) => ({
-            ...prev,
-            loading: false,
-            section,
-            dbError: timetablesRes.error.message,
-          }));
-          return;
-        }
-
-        const userNameMap = new Map(
-          (usersRes.data || []).map((u) => [u.id, u.name])
-        );
-
-        const rawEntries = timetablesRes.data || [];
-        const entries = rawEntries.map((row) => ({
-          ...row,
-          faculty_name: userNameMap.get(row.faculty_id) || "Assigned Faculty",
-        }));
-
-        // 3. Fetch accepted substitution requests for this section's timetable IDs in the selected week
-        let substitutions = [];
-        let subError = "";
-
-        if (rawEntries.length > 0) {
-          const timetableIds = rawEntries.map((r) => r.id);
-          const { data: subData, error: fetchSubError } = await supabase
-            .from("substitution_requests")
-            .select(
-              "id, timetable_id, substitute_id, date, start_period, duration, handover_note, status"
-            )
-            .in("timetable_id", timetableIds)
-            .eq("status", "accepted")
-            .gte("date", weekInfo.startIso)
-            .lte("date", weekInfo.endIso);
-
-          if (fetchSubError) {
-            subError = fetchSubError.message;
-          } else {
-            substitutions = (subData || []).map((sub) => ({
-              ...sub,
-              substitute_name:
-                userNameMap.get(sub.substitute_id) || "Substitute Faculty",
-            }));
-          }
         }
 
         setDataState((prev) => ({
           ...prev,
           loading: false,
-          section,
-          entries,
-          substitutions,
-          dbError: subError,
+          section: data.section || user.section || "",
+          entries: data.entries || [],
+          substitutions: data.substitutions || [],
+          dbError: "",
         }));
       } catch {
         setDataState((prev) => ({
@@ -356,6 +286,10 @@ export default function StudentDashboardPage() {
             <div className="flex items-center gap-1.5">
               <span className="h-3.5 w-3.5 rounded border border-amber-400 bg-amber-100" />
               <span>Substituted</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="h-3.5 w-3.5 rounded border border-purple-400 bg-purple-100" />
+              <span>Swapped</span>
             </div>
           </div>
         </section>
