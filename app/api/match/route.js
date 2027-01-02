@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { hasServiceRoleKey, supabaseAdmin } from "@/lib/supabaseAdmin";
 import { rankEligibleFaculty } from "@/lib/scoring";
 
 const UUID_REGEX =
@@ -171,9 +171,11 @@ export async function GET(request) {
       weekday: "long",
     });
 
-    // 4. Fetch target timetable row & cross-faculty scheduling data via supabaseAdmin
-    //    (caller JWT + faculty/hod role already verified above)
-    const { data: targetSlot, error: slotError } = await supabaseAdmin
+    // 4. Use service-role admin client when configured; otherwise use the
+    //    caller's verified JWT client (never fall back to unauthenticated anon).
+    const dbClient = hasServiceRoleKey ? supabaseAdmin : authedSupabase;
+
+    const { data: targetSlot, error: slotError } = await dbClient
       .from("timetables")
       .select(
         "id, faculty_id, day_of_week, start_period, duration, block_id, subject, section, room"
@@ -210,28 +212,28 @@ export async function GET(request) {
       );
     }
 
-    // 5. Fetch all required scheduling data in parallel using supabaseAdmin
+    // 5. Fetch all required scheduling data in parallel
     const [facultyRes, timetablesRes, leavesRes, unavailRes, acceptedSubsRes] =
       await Promise.all([
-        supabaseAdmin
+        dbClient
           .from("users")
           .select("id, name, email, role, department, subjects, credit_balance")
           .eq("role", "faculty"),
-        supabaseAdmin
+        dbClient
           .from("timetables")
           .select("id, faculty_id, day_of_week, start_period, duration")
           .eq("day_of_week", dayOfWeek),
-        supabaseAdmin
+        dbClient
           .from("leaves")
           .select("id, faculty_id, start_date, end_date, status")
           .lte("start_date", dateStr)
           .gte("end_date", dateStr)
           .in("status", ["approved", "pending"]),
-        supabaseAdmin
+        dbClient
           .from("unavailability")
           .select("id, faculty_id, date, period")
           .eq("date", dateStr),
-        supabaseAdmin
+        dbClient
           .from("substitution_requests")
           .select("id, substitute_id, date, start_period, duration, status")
           .eq("date", dateStr)
