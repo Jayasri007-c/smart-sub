@@ -237,7 +237,7 @@ export async function GET(request) {
           .from("substitution_requests")
           .select("id, substitute_id, date, start_period, duration, status")
           .eq("date", dateStr)
-          .eq("status", "accepted"),
+          .in("status", ["accepted", "pending_hod"]),
       ]);
 
     const firstError =

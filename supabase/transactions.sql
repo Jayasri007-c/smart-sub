@@ -1,15 +1,14 @@
 -- ============================================================================
 -- Automated Faculty Substitution & Smart Scheduling Engine (SVECW)
--- Atomic PostgreSQL ACID Transaction Functions (RPCs)
--- Matches ARCHITECTURE.md and supabase/schema.sql
+-- Canonical Atomic PostgreSQL ACID Transaction Functions (RPCs) — Workflow v2
+-- Matches ARCHITECTURE.md, supabase/schema.sql, and supabase/migration_workflow_v2.sql
+--
+-- Lifecycle:
+--   pending -> faculty accepts -> pending_hod -> HOD approves -> accepted
+--   Credit ledger & student timetable update ONLY when status = 'accepted'.
 -- ============================================================================
 
--- ============================================================================
--- 1. claim_substitution(p_request_id, p_substitute_id)
---    Atomically locks and claims a pending direct or broadcast request.
---    Updates credit_balance (+1 substitute, -1 requester) and writes 2 audit
---    rows to credit_ledger. Rolls back completely on any validation failure.
--- ============================================================================
+-- 1. claim_substitution (faculty accepts -> pending_hod)
 CREATE OR REPLACE FUNCTION public.claim_substitution(
   p_request_id UUID,
   p_substitute_id UUID
@@ -25,7 +24,6 @@ DECLARE
   v_day_of_week TEXT;
   v_end_period INT;
 BEGIN
-  -- Lock the target substitution request row to prevent double-claiming races
   SELECT *
   INTO v_req
   FROM substitution_requests
@@ -44,6 +42,10 @@ BEGIN
     RAISE EXCEPTION 'You cannot claim your own substitution request.';
   END IF;
 
+  IF v_req.rejected_by IS NOT NULL AND p_substitute_id = ANY(v_req.rejected_by) THEN
+    RAISE EXCEPTION 'You have already rejected this request.';
+  END IF;
+
   IF v_req.mode = 'swap' THEN
     RAISE EXCEPTION 'Mutual swap requests must be accepted using accept_mutual_swap.';
   END IF;
@@ -52,26 +54,18 @@ BEGIN
     RAISE EXCEPTION 'This direct request is assigned to another faculty member.';
   END IF;
 
-  -- Lock both user rows in deterministic UUID order to prevent deadlocks
-  PERFORM id
-  FROM users
-  WHERE id IN (v_req.requester_id, p_substitute_id)
-  ORDER BY id
-  FOR UPDATE;
-
   SELECT role
   INTO v_sub_role
   FROM users
   WHERE id = p_substitute_id;
 
   IF v_sub_role IS DISTINCT FROM 'faculty' THEN
-    RAISE EXCEPTION 'Only faculty members can claim substitution requests.';
+    RAISE EXCEPTION 'Only faculty members can accept substitution requests.';
   END IF;
 
   v_day_of_week := trim(to_char(v_req.date, 'FMDay'));
   v_end_period := v_req.start_period + GREATEST(v_req.duration, 1) - 1;
 
-  -- Re-verify substitute is not on approved/pending leave on this date
   IF EXISTS (
     SELECT 1
     FROM leaves l
@@ -83,7 +77,6 @@ BEGIN
     RAISE EXCEPTION 'Substitute is on leave on %.', v_req.date;
   END IF;
 
-  -- Re-verify substitute is not marked unavailable for any overlapping period
   IF EXISTS (
     SELECT 1
     FROM unavailability u
@@ -95,7 +88,6 @@ BEGIN
       v_req.start_period, v_end_period, v_req.date;
   END IF;
 
-  -- Re-verify substitute has no timetable conflict on this weekday/period range
   IF EXISTS (
     SELECT 1
     FROM timetables t
@@ -108,55 +100,35 @@ BEGIN
       v_req.start_period, v_end_period, v_day_of_week;
   END IF;
 
-  -- Re-verify substitute is not already covering another accepted substitution
   IF EXISTS (
     SELECT 1
     FROM substitution_requests s
     WHERE s.id <> p_request_id
       AND s.substitute_id = p_substitute_id
       AND s.date = v_req.date
-      AND s.status = 'accepted'
+      AND s.status IN ('accepted', 'pending_hod')
       AND s.start_period <= v_end_period
       AND (s.start_period + GREATEST(s.duration, 1) - 1) >= v_req.start_period
   ) THEN
-    RAISE EXCEPTION 'Substitute is already covering another class during P%–P% on %.',
+    RAISE EXCEPTION 'Substitute already has an accepted or pending-approval class during P%–P% on %.',
       v_req.start_period, v_end_period, v_req.date;
   END IF;
 
-  -- Claim the request
   UPDATE substitution_requests
-  SET status = 'accepted',
-      substitute_id = p_substitute_id
+  SET status = 'pending_hod',
+      substitute_id = p_substitute_id,
+      expires_at = NULL
   WHERE id = p_request_id;
-
-  -- Atomically adjust credit balances (+1 substitute, -1 requester)
-  UPDATE users
-  SET credit_balance = credit_balance + 1
-  WHERE id = p_substitute_id;
-
-  UPDATE users
-  SET credit_balance = credit_balance - 1
-  WHERE id = v_req.requester_id;
-
-  -- Write 2 audit entries to credit_ledger
-  INSERT INTO credit_ledger (faculty_id, change, reason, request_id)
-  VALUES
-    (p_substitute_id, 1, 'Covered substitution request', p_request_id),
-    (v_req.requester_id, -1, 'Requested substitution coverage', p_request_id);
 
   RETURN jsonb_build_object(
     'ok', true,
     'request_id', p_request_id,
-    'status', 'accepted'
+    'status', 'pending_hod'
   );
 END;
 $$;
 
--- ============================================================================
--- 2. accept_mutual_swap(p_request_id, p_substitute_id)
---    Atomically locks and accepts a pending mutual swap request.
---    Re-verifies BOTH slots are still free. Credits stay neutral (+1/-1 cancel).
--- ============================================================================
+-- 2. accept_mutual_swap (faculty accepts swap -> pending_hod)
 CREATE OR REPLACE FUNCTION public.accept_mutual_swap(
   p_request_id UUID,
   p_substitute_id UUID
@@ -174,7 +146,6 @@ DECLARE
   v_swap_end_period INT;
   v_swap_date DATE;
 BEGIN
-  -- Lock the substitution request row
   SELECT *
   INTO v_req
   FROM substitution_requests
@@ -201,7 +172,6 @@ BEGIN
     RAISE EXCEPTION 'Swap request is missing swap_timetable_id.';
   END IF;
 
-  -- Verify the offered swap class exists and belongs to the substitute
   SELECT *
   INTO v_swap_tt
   FROM timetables
@@ -220,7 +190,6 @@ BEGIN
   v_end_period := v_req.start_period + GREATEST(v_req.duration, 1) - 1;
   v_swap_end_period := v_swap_tt.start_period + GREATEST(v_swap_tt.duration, 1) - 1;
 
-  -- Determine the upcoming calendar date matching the swap slot's day_of_week
   SELECT d::date
   INTO v_swap_date
   FROM generate_series(CURRENT_DATE, CURRENT_DATE + 6, INTERVAL '1 day') AS d
@@ -228,21 +197,19 @@ BEGIN
   ORDER BY d
   LIMIT 1;
 
-  -- 1. Re-verify requester's original slot is not already accepted/claimed on v_req.date
   IF v_req.timetable_id IS NOT NULL AND EXISTS (
     SELECT 1
     FROM substitution_requests s
     WHERE s.id <> p_request_id
       AND s.timetable_id = v_req.timetable_id
       AND s.date = v_req.date
-      AND s.status = 'accepted'
+      AND s.status IN ('accepted', 'pending_hod')
       AND s.start_period <= v_end_period
       AND (s.start_period + GREATEST(s.duration, 1) - 1) >= v_req.start_period
   ) THEN
-    RAISE EXCEPTION 'The requested class slot is already substituted on %.', v_req.date;
+    RAISE EXCEPTION 'The requested class slot is already substituted or awaiting approval on %.', v_req.date;
   END IF;
 
-  -- 2. Re-verify substitute has no timetable conflict for the requester's slot
   IF EXISTS (
     SELECT 1
     FROM timetables t
@@ -256,60 +223,327 @@ BEGIN
       v_req.start_period, v_end_period, v_day_of_week;
   END IF;
 
-  -- 3. Re-verify the colleague's swap slot has no conflicting accepted substitution
   IF v_swap_date IS NOT NULL AND EXISTS (
     SELECT 1
     FROM substitution_requests s
     WHERE s.id <> p_request_id
       AND s.timetable_id = v_req.swap_timetable_id
       AND s.date = v_swap_date
-      AND s.status = 'accepted'
+      AND s.status IN ('accepted', 'pending_hod')
       AND s.start_period <= v_swap_end_period
       AND (s.start_period + GREATEST(s.duration, 1) - 1) >= v_swap_tt.start_period
   ) THEN
-    RAISE EXCEPTION 'The offered swap slot is already substituted on %.', v_swap_date;
+    RAISE EXCEPTION 'The offered swap slot is already substituted or awaiting approval on %.', v_swap_date;
   END IF;
 
-  -- 4. Re-verify substitute is not already covering another accepted sub during Slot 1
   IF EXISTS (
     SELECT 1
     FROM substitution_requests s
     WHERE s.id <> p_request_id
       AND s.substitute_id = p_substitute_id
       AND s.date = v_req.date
-      AND s.status = 'accepted'
+      AND s.status IN ('accepted', 'pending_hod')
       AND s.start_period <= v_end_period
       AND (s.start_period + GREATEST(s.duration, 1) - 1) >= v_req.start_period
   ) THEN
-    RAISE EXCEPTION 'Substitute is already covering another class during P%–P% on %.',
+    RAISE EXCEPTION 'Substitute already has an accepted or pending-approval class during P%–P% on %.',
       v_req.start_period, v_end_period, v_req.date;
   END IF;
 
-  -- Accept the mutual swap
   UPDATE substitution_requests
-  SET status = 'accepted'
+  SET status = 'pending_hod',
+      expires_at = NULL
   WHERE id = p_request_id;
-
-  -- Credits stay neutral for mutual swaps (+1 and -1 cancel out).
-  -- Intentionally skipping users.credit_balance updates and credit_ledger inserts.
 
   RETURN jsonb_build_object(
     'ok', true,
     'request_id', p_request_id,
-    'status', 'accepted',
+    'status', 'pending_hod',
     'credits_changed', false
   );
 END;
 $$;
 
--- ============================================================================
--- 3. withdraw_substitution(p_request_id, p_actor_id)
---    Allows either the requester or substitute to withdraw an accepted request.
---    - Requester withdraws: sets status = 'cancelled', reverses credits (unless swap).
---    - Substitute backs out: clears substitute_id, resets mode = 'broadcast',
---      status = 'pending', expires_at = NULL so it re-enters the Open Broadcast
---      Pool, and reverses credits (unless swap).
--- ============================================================================
+-- 3. reject_substitution (faculty declines; appends to rejected_by)
+CREATE OR REPLACE FUNCTION public.reject_substitution(
+  p_request_id UUID,
+  p_actor_id UUID,
+  p_reason TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_req substitution_requests%ROWTYPE;
+  v_new_rejected_by UUID[];
+  v_new_reasons JSONB;
+  v_trimmed_reason TEXT;
+  v_next_status TEXT;
+  v_next_mode TEXT;
+  v_next_sub_id UUID;
+BEGIN
+  SELECT *
+  INTO v_req
+  FROM substitution_requests
+  WHERE id = p_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Substitution request % not found.', p_request_id;
+  END IF;
+
+  IF v_req.status <> 'pending' THEN
+    RAISE EXCEPTION 'Only pending requests can be declined (current status: %).', v_req.status;
+  END IF;
+
+  IF v_req.requester_id = p_actor_id THEN
+    RAISE EXCEPTION 'Requester cannot reject their own request.';
+  END IF;
+
+  IF v_req.mode IN ('direct', 'swap')
+     AND v_req.substitute_id IS DISTINCT FROM p_actor_id THEN
+    RAISE EXCEPTION 'This request is not addressed to you.';
+  END IF;
+
+  v_new_rejected_by := COALESCE(v_req.rejected_by, '{}'::uuid[]);
+  IF NOT (p_actor_id = ANY(v_new_rejected_by)) THEN
+    v_new_rejected_by := array_append(v_new_rejected_by, p_actor_id);
+  END IF;
+
+  v_trimmed_reason := NULLIF(trim(COALESCE(p_reason, '')), '');
+  v_new_reasons := COALESCE(v_req.rejection_reasons, '{}'::jsonb);
+  IF v_trimmed_reason IS NOT NULL THEN
+    v_new_reasons := v_new_reasons || jsonb_build_object(p_actor_id::text, v_trimmed_reason);
+  END IF;
+
+  v_next_status := v_req.status;
+  v_next_mode := v_req.mode;
+  v_next_sub_id := v_req.substitute_id;
+
+  IF v_req.mode = 'direct' THEN
+    v_next_sub_id := NULL;
+    v_next_mode := 'broadcast';
+    v_next_status := 'pending';
+  ELSIF v_req.mode = 'swap' THEN
+    v_next_sub_id := NULL;
+    v_next_status := 'escalated';
+  END IF;
+
+  UPDATE substitution_requests
+  SET rejected_by = v_new_rejected_by,
+      rejection_reasons = v_new_reasons,
+      substitute_id = v_next_sub_id,
+      mode = v_next_mode,
+      status = v_next_status,
+      expires_at = CASE WHEN v_req.mode IN ('direct', 'swap') THEN NULL ELSE v_req.expires_at END
+  WHERE id = p_request_id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'request_id', p_request_id,
+    'status', v_next_status,
+    'mode', v_next_mode,
+    'action', CASE
+      WHEN v_req.mode = 'direct' THEN 'rerouted_to_pool'
+      WHEN v_req.mode = 'swap' THEN 'escalated_to_hod'
+      ELSE 'hidden_for_faculty'
+    END
+  );
+END;
+$$;
+
+-- 4. hod_approve_substitution (HOD approves pending_hod or force-assigns)
+CREATE OR REPLACE FUNCTION public.hod_approve_substitution(
+  p_request_id UUID,
+  p_hod_id UUID,
+  p_override_substitute_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_req substitution_requests%ROWTYPE;
+  v_hod_role TEXT;
+  v_sub_id UUID;
+BEGIN
+  SELECT role
+  INTO v_hod_role
+  FROM users
+  WHERE id = p_hod_id;
+
+  IF v_hod_role IS DISTINCT FROM 'hod' THEN
+    RAISE EXCEPTION 'Only the HOD can approve substitution requests.';
+  END IF;
+
+  SELECT *
+  INTO v_req
+  FROM substitution_requests
+  WHERE id = p_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Substitution request % not found.', p_request_id;
+  END IF;
+
+  IF v_req.status NOT IN ('pending_hod', 'pending', 'escalated') THEN
+    RAISE EXCEPTION 'Request cannot be approved from status: %.', v_req.status;
+  END IF;
+
+  v_sub_id := COALESCE(p_override_substitute_id, v_req.substitute_id);
+  IF v_sub_id IS NULL THEN
+    RAISE EXCEPTION 'No substitute faculty assigned to approve.';
+  END IF;
+
+  IF v_sub_id = v_req.requester_id THEN
+    RAISE EXCEPTION 'Requester cannot be assigned as their own substitute.';
+  END IF;
+
+  PERFORM id
+  FROM users
+  WHERE id IN (v_req.requester_id, v_sub_id)
+  ORDER BY id
+  FOR UPDATE;
+
+  UPDATE substitution_requests
+  SET status = 'accepted',
+      substitute_id = v_sub_id,
+      expires_at = NULL
+  WHERE id = p_request_id;
+
+  IF v_req.mode <> 'swap' THEN
+    UPDATE users
+    SET credit_balance = credit_balance + 1
+    WHERE id = v_sub_id;
+
+    UPDATE users
+    SET credit_balance = credit_balance - 1
+    WHERE id = v_req.requester_id;
+
+    INSERT INTO credit_ledger (faculty_id, change, reason, request_id)
+    VALUES
+      (
+        v_sub_id,
+        1,
+        CASE
+          WHEN p_override_substitute_id IS NOT NULL THEN 'HOD force-assigned substitution'
+          ELSE 'Covered substitution (HOD approved)'
+        END,
+        p_request_id
+      ),
+      (
+        v_req.requester_id,
+        -1,
+        CASE
+          WHEN p_override_substitute_id IS NOT NULL THEN 'HOD force-assigned coverage'
+          ELSE 'Requested substitution coverage (HOD approved)'
+        END,
+        p_request_id
+      );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'request_id', p_request_id,
+    'status', 'accepted',
+    'substitute_id', v_sub_id,
+    'credits_updated', (v_req.mode <> 'swap')
+  );
+END;
+$$;
+
+-- 5. hod_reject_substitution (HOD rejects & reopens or closes request)
+CREATE OR REPLACE FUNCTION public.hod_reject_substitution(
+  p_request_id UUID,
+  p_hod_id UUID,
+  p_reopen BOOLEAN DEFAULT true,
+  p_reason TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_req substitution_requests%ROWTYPE;
+  v_hod_role TEXT;
+  v_new_rejected_by UUID[];
+  v_new_reasons JSONB;
+  v_trimmed_reason TEXT;
+BEGIN
+  SELECT role
+  INTO v_hod_role
+  FROM users
+  WHERE id = p_hod_id;
+
+  IF v_hod_role IS DISTINCT FROM 'hod' THEN
+    RAISE EXCEPTION 'Only the HOD can reject substitution requests.';
+  END IF;
+
+  SELECT *
+  INTO v_req
+  FROM substitution_requests
+  WHERE id = p_request_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Substitution request % not found.', p_request_id;
+  END IF;
+
+  IF v_req.status NOT IN ('pending_hod', 'pending', 'escalated') THEN
+    RAISE EXCEPTION 'Request cannot be rejected from status: %.', v_req.status;
+  END IF;
+
+  v_new_rejected_by := COALESCE(v_req.rejected_by, '{}'::uuid[]);
+  IF v_req.substitute_id IS NOT NULL
+     AND NOT (v_req.substitute_id = ANY(v_new_rejected_by)) THEN
+    v_new_rejected_by := array_append(v_new_rejected_by, v_req.substitute_id);
+  END IF;
+
+  v_trimmed_reason := NULLIF(trim(COALESCE(p_reason, '')), '');
+  v_new_reasons := COALESCE(v_req.rejection_reasons, '{}'::jsonb);
+  IF v_trimmed_reason IS NOT NULL THEN
+    v_new_reasons := v_new_reasons || jsonb_build_object(p_hod_id::text, v_trimmed_reason);
+  END IF;
+
+  IF p_reopen THEN
+    UPDATE substitution_requests
+    SET substitute_id = NULL,
+        rejected_by = v_new_rejected_by,
+        rejection_reasons = v_new_reasons,
+        mode = CASE WHEN mode = 'direct' THEN 'broadcast' ELSE mode END,
+        status = 'pending',
+        expires_at = NULL
+    WHERE id = p_request_id;
+
+    RETURN jsonb_build_object(
+      'ok', true,
+      'request_id', p_request_id,
+      'status', 'pending',
+      'action', 'reopened'
+    );
+  ELSE
+    UPDATE substitution_requests
+    SET rejected_by = v_new_rejected_by,
+        rejection_reasons = v_new_reasons,
+        status = 'rejected',
+        expires_at = NULL
+    WHERE id = p_request_id;
+
+    RETURN jsonb_build_object(
+      'ok', true,
+      'request_id', p_request_id,
+      'status', 'rejected',
+      'action', 'rejected'
+    );
+  END IF;
+END;
+$$;
+
+-- 6. withdraw_substitution (supports accepted and pending_hod)
 CREATE OR REPLACE FUNCTION public.withdraw_substitution(
   p_request_id UUID,
   p_actor_id UUID
@@ -322,9 +556,9 @@ AS $$
 DECLARE
   v_req substitution_requests%ROWTYPE;
   v_is_swap BOOLEAN;
+  v_was_accepted BOOLEAN;
   v_prev_substitute_id UUID;
 BEGIN
-  -- Lock the substitution request row
   SELECT *
   INTO v_req
   FROM substitution_requests
@@ -335,8 +569,8 @@ BEGIN
     RAISE EXCEPTION 'Substitution request % not found.', p_request_id;
   END IF;
 
-  IF v_req.status <> 'accepted' THEN
-    RAISE EXCEPTION 'Only accepted substitutions can be withdrawn (current status: %).',
+  IF v_req.status NOT IN ('accepted', 'pending_hod') THEN
+    RAISE EXCEPTION 'Only accepted or pending-approval substitutions can be withdrawn (current status: %).',
       v_req.status;
   END IF;
 
@@ -346,10 +580,10 @@ BEGIN
   END IF;
 
   v_is_swap := (v_req.mode = 'swap');
+  v_was_accepted := (v_req.status = 'accepted');
   v_prev_substitute_id := v_req.substitute_id;
 
-  -- Lock both user rows in deterministic order when credits need reversal
-  IF NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
+  IF v_was_accepted AND NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
     PERFORM id
     FROM users
     WHERE id IN (v_req.requester_id, v_prev_substitute_id)
@@ -358,12 +592,11 @@ BEGIN
   END IF;
 
   IF p_actor_id = v_req.requester_id THEN
-    -- Requester withdraws: cancel request permanently
     UPDATE substitution_requests
     SET status = 'cancelled'
     WHERE id = p_request_id;
 
-    IF NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
+    IF v_was_accepted AND NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
       UPDATE users
       SET credit_balance = credit_balance + 1
       WHERE id = v_req.requester_id;
@@ -382,10 +615,9 @@ BEGIN
       'ok', true,
       'request_id', p_request_id,
       'action', 'cancelled',
-      'credits_reversed', (NOT v_is_swap AND v_prev_substitute_id IS NOT NULL)
+      'credits_reversed', (v_was_accepted AND NOT v_is_swap AND v_prev_substitute_id IS NOT NULL)
     );
   ELSE
-    -- Substitute backs out: re-open slot in the Open Broadcast Pool
     UPDATE substitution_requests
     SET substitute_id = NULL,
         mode = 'broadcast',
@@ -393,7 +625,7 @@ BEGIN
         expires_at = NULL
     WHERE id = p_request_id;
 
-    IF NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
+    IF v_was_accepted AND NOT v_is_swap AND v_prev_substitute_id IS NOT NULL THEN
       UPDATE users
       SET credit_balance = credit_balance + 1
       WHERE id = v_req.requester_id;
@@ -412,13 +644,15 @@ BEGIN
       'ok', true,
       'request_id', p_request_id,
       'action', 'rebroadcasted',
-      'credits_reversed', (NOT v_is_swap AND v_prev_substitute_id IS NOT NULL)
+      'credits_reversed', (v_was_accepted AND NOT v_is_swap AND v_prev_substitute_id IS NOT NULL)
     );
   END IF;
 END;
 $$;
 
--- Allow client calls via Supabase RPC (anon for demo switcher mode, authenticated for Auth mode)
-GRANT EXECUTE ON FUNCTION public.claim_substitution(UUID, UUID) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.accept_mutual_swap(UUID, UUID) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.withdraw_substitution(UUID, UUID) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_substitution(UUID, UUID) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.accept_mutual_swap(UUID, UUID) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.reject_substitution(UUID, UUID, TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.hod_approve_substitution(UUID, UUID, UUID) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.hod_reject_substitution(UUID, UUID, BOOLEAN, TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.withdraw_substitution(UUID, UUID) TO authenticated, service_role;

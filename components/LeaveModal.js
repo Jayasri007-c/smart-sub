@@ -185,11 +185,8 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
 
   function getRowConfig(item) {
     const existing = overrides[item.key];
-    const defaultMode = item.isEmergencyCutoff ? "escalate" : "broadcast";
     return {
-      mode: item.isEmergencyCutoff
-        ? "escalate"
-        : existing?.mode || defaultMode,
+      mode: existing?.mode || "broadcast",
       substituteId:
         existing?.substituteId || dataState.colleagues[0]?.id || "",
       handoverNote: existing?.handoverNote || "",
@@ -210,7 +207,6 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
     setOverrides((prev) => {
       const next = { ...prev };
       for (const item of affectedClasses) {
-        if (item.isEmergencyCutoff) continue;
         next[item.key] = {
           ...(next[item.key] || {}),
           mode: "broadcast",
@@ -312,6 +308,7 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
             mode: isEscalate ? "direct" : cfg.mode,
             swap_timetable_id: null,
             status: isEscalate ? "escalated" : "pending",
+            is_emergency: Boolean(item.isEmergencyCutoff),
             handover_note: cfg.handoverNote.trim() || null,
             expires_at: isDirect
               ? computeDynamicExpiry(item.date, item.startPeriod)
@@ -561,8 +558,8 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
                                 </span>
                               )}
                               {item.isEmergencyCutoff && (
-                                <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-semibold text-amber-900 uppercase">
-                                  &lt; 2h Cutoff &rarr; HOD
+                                <span className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800 uppercase">
+                                  Emergency (&lt; 2h) &bull; Faculty + HOD
                                 </span>
                               )}
                             </div>
@@ -590,14 +587,13 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
                               Coverage Mode
                             </label>
                             <select
-                              disabled={item.isEmergencyCutoff}
                               value={cfg.mode}
                               onChange={(e) =>
                                 updateRowConfig(item.key, {
                                   mode: e.target.value,
                                 })
                               }
-                              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 disabled:bg-amber-50 disabled:text-amber-900"
+                              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200"
                             >
                               <option value="broadcast">Open Broadcast</option>
                               <option value="direct">Direct Match</option>
@@ -605,7 +601,7 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
                             </select>
                           </div>
 
-                          {cfg.mode === "direct" && !item.isEmergencyCutoff && (
+                          {cfg.mode === "direct" && (
                             <div className="sm:col-span-4">
                               <label className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                                 Assign Colleague
@@ -642,7 +638,7 @@ export default function LeaveModal({ facultyId, onClose, onSuccess }) {
 
                           <div
                             className={
-                              cfg.mode === "direct" && !item.isEmergencyCutoff
+                              cfg.mode === "direct"
                                 ? "sm:col-span-4"
                                 : "sm:col-span-8"
                             }

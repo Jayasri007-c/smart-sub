@@ -29,7 +29,7 @@ function getWeekdayFromIso(dateStr) {
 function formatFriendlyRpcError(error) {
   const msg = String(error?.message || "Action failed. Please try again.");
   if (msg.toLowerCase().includes("no longer pending")) {
-    return "This slot was just claimed by someone else.";
+    return "This slot was just accepted or updated by someone else.";
   }
   return msg;
 }
@@ -59,12 +59,14 @@ export default function NotificationFeed({ currentUser, onChange }) {
   const [tab, setTab] = useState("actionable");
   const [expandedGroups, setExpandedGroups] = useState({});
   const [busyId, setBusyId] = useState(null);
+  const [rejectingId, setRejectingId] = useState(null);
+  const [rejectReason, setRejectReason] = useState("");
   const [feedback, setFeedback] = useState(null);
 
   const [feedState, setFeedState] = useState({
     loading: true,
     pendingRequests: [],
-    acceptedRequests: [],
+    activeRequests: [],
     ownTimetables: [],
     leaves: [],
     unavailability: [],
@@ -83,7 +85,7 @@ export default function NotificationFeed({ currentUser, onChange }) {
       try {
         const [
           pendingRes,
-          acceptedRes,
+          activeRes,
           usersRes,
           timetablesRes,
           leavesRes,
@@ -92,17 +94,18 @@ export default function NotificationFeed({ currentUser, onChange }) {
           supabase
             .from("substitution_requests")
             .select(
-              "id, leave_id, timetable_id, requester_id, substitute_id, date, start_period, duration, mode, swap_timetable_id, status, handover_note, created_at, expires_at"
+              "id, leave_id, timetable_id, requester_id, substitute_id, date, start_period, duration, mode, swap_timetable_id, status, is_emergency, rejected_by, rejection_reasons, handover_note, created_at, expires_at"
             )
             .eq("status", "pending")
+            .order("is_emergency", { ascending: false })
             .order("date", { ascending: true })
             .order("start_period", { ascending: true }),
           supabase
             .from("substitution_requests")
             .select(
-              "id, leave_id, timetable_id, requester_id, substitute_id, date, start_period, duration, mode, swap_timetable_id, status, handover_note, created_at, expires_at"
+              "id, leave_id, timetable_id, requester_id, substitute_id, date, start_period, duration, mode, swap_timetable_id, status, is_emergency, rejected_by, handover_note, created_at, expires_at"
             )
-            .eq("status", "accepted")
+            .in("status", ["accepted", "pending_hod"])
             .gte("date", todayIso)
             .or(`requester_id.eq.${userId},substitute_id.eq.${userId}`)
             .order("date", { ascending: true })
@@ -127,7 +130,7 @@ export default function NotificationFeed({ currentUser, onChange }) {
 
         const firstErr =
           pendingRes.error ||
-          acceptedRes.error ||
+          activeRes.error ||
           usersRes.error ||
           timetablesRes.error ||
           leavesRes.error ||
@@ -152,7 +155,7 @@ export default function NotificationFeed({ currentUser, onChange }) {
         setFeedState({
           loading: false,
           pendingRequests: pendingRes.data || [],
-          acceptedRequests: acceptedRes.data || [],
+          activeRequests: activeRes.data || [],
           ownTimetables,
           leaves: leavesRes.data || [],
           unavailability: unavailRes.data || [],
@@ -188,7 +191,6 @@ export default function NotificationFeed({ currentUser, onChange }) {
         "postgres_changes",
         { event: "*", schema: "public", table: "substitution_requests" },
         (payload) => {
-          // Instant auto-dismiss when a pending row transitions away from 'pending'
           if (payload.eventType === "DELETE" && payload.old?.id) {
             setFeedState((prev) => ({
               ...prev,
@@ -219,144 +221,156 @@ export default function NotificationFeed({ currentUser, onChange }) {
     };
   }, [userId, loadFeed]);
 
-  // Compute Guardrail 1 (Strict Filtering), Guardrail 3 (Daily Cap), and Guardrail 2 (Leave Grouping)
-  const { feedItems, actionableCount, mutedDates } = useMemo(() => {
-    const {
-      pendingRequests,
-      acceptedRequests,
-      ownTimetables,
-      leaves,
-      unavailability,
-    } = feedState;
+  // Guardrails: strict filtering, rejected_by hiding, daily cap (emergencies exempt), leave grouping
+  const { feedItems, actionableCount, mutedDates, pendingHodCount } =
+    useMemo(() => {
+      const {
+        pendingRequests,
+        activeRequests,
+        ownTimetables,
+        leaves,
+        unavailability,
+      } = feedState;
 
-    // Count how many accepted substitutions THIS faculty is covering per date
-    const coveringSubsByDate = new Map();
-    for (const sub of acceptedRequests) {
-      if (sub.substitute_id !== userId) continue;
-      if (!coveringSubsByDate.has(sub.date)) {
-        coveringSubsByDate.set(sub.date, []);
-      }
-      coveringSubsByDate.get(sub.date).push(sub);
-    }
+      const coveringSubsByDate = new Map();
+      let hodPendingCount = 0;
 
-    const mutedDateSet = new Set();
-    const visibleRequests = [];
-
-    for (const req of pendingRequests) {
-      // Direct or Mutual Swap addressed to THIS faculty
-      if (req.mode === "direct" || req.mode === "swap") {
-        if (req.substitute_id === userId) {
-          visibleRequests.push(req);
+      for (const sub of activeRequests) {
+        if (sub.status === "pending_hod") hodPendingCount += 1;
+        if (sub.substitute_id !== userId) continue;
+        if (!coveringSubsByDate.has(sub.date)) {
+          coveringSubsByDate.set(sub.date, []);
         }
-        continue;
+        coveringSubsByDate.get(sub.date).push(sub);
       }
 
-      // Broadcast filtering
-      if (req.mode === "broadcast") {
-        if (req.requester_id === userId) continue;
+      const mutedDateSet = new Set();
+      const visibleRequests = [];
 
-        const reqStart = Number(req.start_period);
-        const reqDur = Math.max(1, Number(req.duration) || 1);
-        const reqEnd = reqStart + reqDur - 1;
-        const reqDay = getWeekdayFromIso(req.date);
-
-        // Guardrail 3: Daily Accept Cap (2+ accepted classes on that date -> hide broadcasts)
-        const acceptedOnDate = coveringSubsByDate.get(req.date) || [];
-        if (acceptedOnDate.length >= DAILY_ACCEPT_CAP) {
-          mutedDateSet.add(req.date);
+      for (const req of pendingRequests) {
+        // Hide any request this faculty member has already rejected
+        if (Array.isArray(req.rejected_by) && req.rejected_by.includes(userId)) {
           continue;
         }
 
-        // Guardrail 1a: Leave check
-        const onLeave = leaves.some(
-          (l) => l.start_date <= req.date && req.date <= l.end_date
-        );
-        if (onLeave) continue;
+        // Direct or Mutual Swap addressed to THIS faculty
+        if (req.mode === "direct" || req.mode === "swap") {
+          if (req.substitute_id === userId) {
+            visibleRequests.push(req);
+          }
+          continue;
+        }
 
-        // Guardrail 1b: Unavailability check
-        const markedUnavailable = unavailability.some(
-          (u) =>
-            u.date === req.date &&
-            Number(u.period) >= reqStart &&
-            Number(u.period) <= reqEnd
-        );
-        if (markedUnavailable) continue;
+        // Broadcast (or dual-routed Emergency) filtering
+        if (req.mode === "broadcast" || req.is_emergency) {
+          if (req.requester_id === userId) continue;
 
-        // Guardrail 1c: Own timetable conflict check
-        const teachingConflict = ownTimetables.some(
-          (t) =>
-            t.day_of_week === reqDay &&
+          const reqStart = Number(req.start_period);
+          const reqDur = Math.max(1, Number(req.duration) || 1);
+          const reqEnd = reqStart + reqDur - 1;
+          const reqDay = getWeekdayFromIso(req.date);
+
+          // Daily Accept Cap (2+ accepted/pending_hod classes on that date -> mute normal broadcasts; emergencies bypass mute)
+          const acceptedOnDate = coveringSubsByDate.get(req.date) || [];
+          if (!req.is_emergency && acceptedOnDate.length >= DAILY_ACCEPT_CAP) {
+            mutedDateSet.add(req.date);
+            continue;
+          }
+
+          // Leave check
+          const onLeave = leaves.some(
+            (l) => l.start_date <= req.date && req.date <= l.end_date
+          );
+          if (onLeave) continue;
+
+          // Unavailability check
+          const markedUnavailable = unavailability.some(
+            (u) =>
+              u.date === req.date &&
+              Number(u.period) >= reqStart &&
+              Number(u.period) <= reqEnd
+          );
+          if (markedUnavailable) continue;
+
+          // Own timetable conflict check
+          const teachingConflict = ownTimetables.some(
+            (t) =>
+              t.day_of_week === reqDay &&
+              rangesOverlap(
+                reqStart,
+                reqDur,
+                Number(t.start_period),
+                Math.max(1, Number(t.duration) || 1)
+              )
+          );
+          if (teachingConflict) continue;
+
+          // Already covering an accepted or pending_hod substitution overlapping that time
+          const coveringConflict = acceptedOnDate.some((sub) =>
             rangesOverlap(
               reqStart,
               reqDur,
-              Number(t.start_period),
-              Math.max(1, Number(t.duration) || 1)
+              Number(sub.start_period),
+              Math.max(1, Number(sub.duration) || 1)
             )
-        );
-        if (teachingConflict) continue;
+          );
+          if (coveringConflict) continue;
 
-        // Guardrail 1d: Already covering an accepted substitution overlapping that time
-        const coveringConflict = acceptedOnDate.some((sub) =>
-          rangesOverlap(
-            reqStart,
-            reqDur,
-            Number(sub.start_period),
-            Math.max(1, Number(sub.duration) || 1)
-          )
-        );
-        if (coveringConflict) continue;
-
-        visibleRequests.push(req);
+          visibleRequests.push(req);
+        }
       }
-    }
 
-    // Guardrail 2: Group multi-period broadcast requests sharing (leave_id, requester_id)
-    const leaveBuckets = new Map();
-    const standalone = [];
+      // Group non-emergency broadcast requests sharing (leave_id, requester_id)
+      const leaveBuckets = new Map();
+      const standalone = [];
 
-    for (const req of visibleRequests) {
-      if (req.mode === "broadcast" && req.leave_id) {
-        const groupKey = `${req.leave_id}|${req.requester_id}`;
-        if (!leaveBuckets.has(groupKey)) leaveBuckets.set(groupKey, []);
-        leaveBuckets.get(groupKey).push(req);
-      } else {
-        standalone.push({ type: "single", key: req.id, req });
+      for (const req of visibleRequests) {
+        if (!req.is_emergency && req.mode === "broadcast" && req.leave_id) {
+          const groupKey = `${req.leave_id}|${req.requester_id}`;
+          if (!leaveBuckets.has(groupKey)) leaveBuckets.set(groupKey, []);
+          leaveBuckets.get(groupKey).push(req);
+        } else {
+          standalone.push({ type: "single", key: req.id, req });
+        }
       }
-    }
 
-    const items = [...standalone];
-    for (const [groupKey, groupReqs] of leaveBuckets.entries()) {
-      if (groupReqs.length >= 2) {
-        items.push({
-          type: "leave_group",
-          key: groupKey,
-          leaveId: groupReqs[0].leave_id,
-          requesterId: groupReqs[0].requester_id,
-          requests: groupReqs,
-        });
-      } else {
-        items.push({
-          type: "single",
-          key: groupReqs[0].id,
-          req: groupReqs[0],
-        });
+      const items = [...standalone];
+      for (const [groupKey, groupReqs] of leaveBuckets.entries()) {
+        if (groupReqs.length >= 2) {
+          items.push({
+            type: "leave_group",
+            key: groupKey,
+            leaveId: groupReqs[0].leave_id,
+            requesterId: groupReqs[0].requester_id,
+            requests: groupReqs,
+          });
+        } else {
+          items.push({
+            type: "single",
+            key: groupReqs[0].id,
+            req: groupReqs[0],
+          });
+        }
       }
-    }
 
-    // Sort by earliest date/period
-    items.sort((a, b) => {
-      const reqA = a.type === "single" ? a.req : a.requests[0];
-      const reqB = b.type === "single" ? b.req : b.requests[0];
-      if (reqA.date !== reqB.date) return reqA.date.localeCompare(reqB.date);
-      return Number(reqA.start_period) - Number(reqB.start_period);
-    });
+      // Pin emergencies at the very top, then sort by earliest date/period
+      items.sort((a, b) => {
+        const reqA = a.type === "single" ? a.req : a.requests[0];
+        const reqB = b.type === "single" ? b.req : b.requests[0];
+        const emA = reqA.is_emergency ? 0 : 1;
+        const emB = reqB.is_emergency ? 0 : 1;
+        if (emA !== emB) return emA - emB;
+        if (reqA.date !== reqB.date) return reqA.date.localeCompare(reqB.date);
+        return Number(reqA.start_period) - Number(reqB.start_period);
+      });
 
-    return {
-      feedItems: items,
-      actionableCount: visibleRequests.length,
-      mutedDates: [...mutedDateSet].sort(),
-    };
-  }, [feedState, userId]);
+      return {
+        feedItems: items,
+        actionableCount: visibleRequests.length,
+        mutedDates: [...mutedDateSet].sort(),
+        pendingHodCount: hodPendingCount,
+      };
+    }, [feedState, userId]);
 
   function toggleGroup(groupKey) {
     setExpandedGroups((prev) => ({
@@ -381,7 +395,6 @@ export default function NotificationFeed({ currentUser, onChange }) {
         return;
       }
 
-      // Immediately dismiss from pending list
       setFeedState((prev) => ({
         ...prev,
         pendingRequests: prev.pendingRequests.filter((r) => r.id !== req.id),
@@ -389,7 +402,8 @@ export default function NotificationFeed({ currentUser, onChange }) {
 
       setFeedback({
         type: "success",
-        message: "Slot claimed! Your timetable and credit balance (+1) have been updated.",
+        message:
+          "Accepted and sent to HOD for final approval! Your timetable and credits will update once approved.",
       });
       await loadFeed({ silent: true });
       if (typeof onChange === "function") onChange();
@@ -423,8 +437,49 @@ export default function NotificationFeed({ currentUser, onChange }) {
 
       setFeedback({
         type: "success",
-        message: "Mutual swap accepted! Credits stay neutral (+1/-1 cancel out).",
+        message:
+          "Mutual swap accepted and sent to HOD for final approval (credits stay neutral).",
       });
+      await loadFeed({ silent: true });
+      if (typeof onChange === "function") onChange();
+    } catch (err) {
+      setFeedback({ type: "error", message: formatFriendlyRpcError(err) });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConfirmReject(req) {
+    setBusyId(req.id);
+    setFeedback(null);
+
+    try {
+      const { data, error } = await supabase.rpc("reject_substitution", {
+        p_request_id: req.id,
+        p_actor_id: userId,
+        p_reason: rejectReason.trim() || null,
+      });
+
+      if (error) {
+        setFeedback({ type: "error", message: formatFriendlyRpcError(error) });
+        return;
+      }
+
+      setRejectingId(null);
+      setRejectReason("");
+      setFeedState((prev) => ({
+        ...prev,
+        pendingRequests: prev.pendingRequests.filter((r) => r.id !== req.id),
+      }));
+
+      const msg =
+        data?.action === "rerouted_to_pool"
+          ? "Request declined — automatically re-routed to other eligible faculty."
+          : data?.action === "escalated_to_hod"
+            ? "Swap request declined — escalated to HOD for assignment."
+            : "Request declined and hidden from your feed. It remains open for other eligible faculty.";
+
+      setFeedback({ type: "success", message: msg });
       await loadFeed({ silent: true });
       if (typeof onChange === "function") onChange();
     } catch (err) {
@@ -451,8 +506,12 @@ export default function NotificationFeed({ currentUser, onChange }) {
 
       const actionText =
         data?.action === "cancelled"
-          ? "Substitution cancelled and credits reversed."
-          : "Backed out — slot re-entered the Open Broadcast Pool and credits reversed.";
+          ? data?.credits_reversed
+            ? "Substitution cancelled and credits reversed."
+            : "Substitution cancelled."
+          : data?.credits_reversed
+            ? "Backed out — slot re-entered the Open Broadcast Pool and credits reversed."
+            : "Backed out — slot re-entered the Open Broadcast Pool.";
 
       setFeedback({
         type: "success",
@@ -474,7 +533,9 @@ export default function NotificationFeed({ currentUser, onChange }) {
       ? feedState.timetableMap.get(req.swap_timetable_id)
       : null;
     const isBusy = busyId === req.id;
+    const isRejecting = rejectingId === req.id;
     const isLab = Number(req.duration) > 1;
+    const isEmergency = Boolean(req.is_emergency);
     const expiryLabel = formatExpiryLabel(req.expires_at);
 
     const modeBadge =
@@ -496,99 +557,166 @@ export default function NotificationFeed({ currentUser, onChange }) {
     return (
       <div
         key={req.id}
-        className={`flex flex-col gap-3 rounded-xl border border-slate-200 p-4 sm:flex-row sm:items-center sm:justify-between ${
-          compact ? "bg-slate-50/80" : "bg-white"
+        className={`rounded-xl border p-4 ${
+          isEmergency
+            ? "border-rose-300 bg-rose-50/70"
+            : compact
+              ? "border-slate-200 bg-slate-50/80"
+              : "border-slate-200 bg-white"
         }`}
       >
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!compact && (
-              <span
-                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${modeBadge.cls}`}
-              >
-                {modeBadge.label}
-              </span>
-            )}
-            {isLab && (
-              <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
-                Lab &bull; {req.duration} hrs
-              </span>
-            )}
-            <span className="text-sm font-semibold text-slate-900">
-              {tt?.subject || "Scheduled Class"}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-600">
-            {!compact && (
-              <span>
-                From:{" "}
-                <strong className="text-slate-800">
-                  {requester?.name || "Faculty"}
-                </strong>
-              </span>
-            )}
-            <span>
-              {formatShortDate(req.date)} ({getWeekdayFromIso(req.date)})
-            </span>
-            <span>
-              {formatPeriodRange(req.start_period, req.duration)} (
-              {formatPeriodTime(req.start_period)})
-            </span>
-            <span>{tt?.section || "—"}</span>
-            <span>{tt?.room || "TBD"}</span>
-          </div>
-
-          {req.mode === "swap" && swapTt && (
-            <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1 text-xs text-purple-900">
-              <span className="font-semibold">In exchange for your:</span>
-              <span>
-                {swapTt.subject} ({swapTt.day_of_week}{" "}
-                {formatPeriodRange(swapTt.start_period, swapTt.duration)} &bull;{" "}
-                {swapTt.section})
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isEmergency && (
+                <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-bold tracking-wide text-white uppercase">
+                  Emergency
+                </span>
+              )}
+              {!compact && (
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${modeBadge.cls}`}
+                >
+                  {modeBadge.label}
+                </span>
+              )}
+              {isLab && (
+                <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
+                  Lab &bull; {req.duration} hrs
+                </span>
+              )}
+              <span className="text-sm font-semibold text-slate-900">
+                {tt?.subject || "Scheduled Class"}
               </span>
             </div>
-          )}
 
-          {req.handover_note && (
-            <p className="text-xs text-slate-600">
-              <span className="font-medium text-slate-700">Note:</span>{" "}
-              {req.handover_note}
-            </p>
-          )}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-600">
+              {!compact && (
+                <span>
+                  From:{" "}
+                  <strong className="text-slate-800">
+                    {requester?.name || "Faculty"}
+                  </strong>
+                </span>
+              )}
+              <span>
+                {formatShortDate(req.date)} ({getWeekdayFromIso(req.date)})
+              </span>
+              <span>
+                {formatPeriodRange(req.start_period, req.duration)} (
+                {formatPeriodTime(req.start_period)})
+              </span>
+              <span>{tt?.section || "—"}</span>
+              <span>{tt?.room || "TBD"}</span>
+            </div>
 
-          {expiryLabel && req.mode !== "broadcast" && (
-            <p className="text-[11px] text-amber-700">
-              Auto-escalates to HOD at {expiryLabel}
-            </p>
-          )}
-        </div>
+            {req.mode === "swap" && swapTt && (
+              <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1 text-xs text-purple-900">
+                <span className="font-semibold">In exchange for your:</span>
+                <span>
+                  {swapTt.subject} ({swapTt.day_of_week}{" "}
+                  {formatPeriodRange(swapTt.start_period, swapTt.duration)}{" "}
+                  &bull; {swapTt.section})
+                </span>
+              </div>
+            )}
 
-        <div className="shrink-0">
-          {req.mode === "swap" ? (
+            {req.handover_note && (
+              <p className="text-xs text-slate-600">
+                <span className="font-medium text-slate-700">Note:</span>{" "}
+                {req.handover_note}
+              </p>
+            )}
+
+            {expiryLabel && req.mode !== "broadcast" && !isEmergency && (
+              <p className="text-[11px] text-amber-700">
+                Auto-escalates to HOD at {expiryLabel}
+              </p>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {req.mode === "swap" ? (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleAcceptSwap(req)}
+                className="rounded-lg bg-purple-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-purple-700 disabled:opacity-60 cursor-pointer"
+              >
+                {isBusy && !isRejecting ? "Accepting..." : "Accept Swap"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleClaim(req)}
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition disabled:opacity-60 cursor-pointer ${
+                  isEmergency
+                    ? "bg-rose-600 hover:bg-rose-700"
+                    : "bg-emerald-600 hover:bg-emerald-700"
+                }`}
+              >
+                {isBusy && !isRejecting
+                  ? "Submitting..."
+                  : req.mode === "direct"
+                    ? "Accept"
+                    : "Accept"}
+              </button>
+            )}
+
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => handleAcceptSwap(req)}
-              className="w-full rounded-lg bg-purple-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-purple-700 disabled:opacity-60 sm:w-auto cursor-pointer"
+              onClick={() => {
+                if (isRejecting) {
+                  setRejectingId(null);
+                  setRejectReason("");
+                } else {
+                  setRejectingId(req.id);
+                  setRejectReason("");
+                }
+              }}
+              className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 disabled:opacity-60 cursor-pointer"
             >
-              {isBusy ? "Accepting..." : "Accept Swap"}
+              Reject
             </button>
-          ) : (
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => handleClaim(req)}
-              className="w-full rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-60 sm:w-auto cursor-pointer"
-            >
-              {isBusy
-                ? "Claiming..."
-                : req.mode === "direct"
-                  ? "Accept Request"
-                  : "Claim Slot"}
-            </button>
-          )}
+          </div>
         </div>
+
+        {/* Inline Optional Rejection Reason */}
+        {isRejecting && (
+          <div className="mt-3 flex flex-col gap-2 rounded-lg border border-rose-200 bg-white p-3 sm:flex-row sm:items-center">
+            <input
+              type="text"
+              maxLength={160}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Optional short reason for rejecting (e.g., invigilation, meeting)..."
+              className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-200"
+            />
+            <div className="flex shrink-0 gap-2">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleConfirmReject(req)}
+                className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
+              >
+                {isBusy ? "Rejecting..." : "Confirm Reject"}
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  setRejectingId(null);
+                  setRejectReason("");
+                }}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -633,7 +761,7 @@ export default function NotificationFeed({ currentUser, onChange }) {
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            My Accepted &amp; Active ({feedState.acceptedRequests.length})
+            Active &amp; Pending HOD ({feedState.activeRequests.length})
           </button>
         </div>
       </div>
@@ -671,8 +799,23 @@ export default function NotificationFeed({ currentUser, onChange }) {
           <strong className="text-slate-800">Broadcasts paused</strong> for{" "}
           {mutedDates.map(formatShortDate).join(", ")} &mdash; you already
           accepted {DAILY_ACCEPT_CAP}+ classes on{" "}
-          {mutedDates.length === 1 ? "that day" : "those days"}. Direct and
-          swap requests addressed to you are still shown below.
+          {mutedDates.length === 1 ? "that day" : "those days"}. Direct, swap,
+          and emergency requests are still shown.
+        </div>
+      )}
+
+      {tab === "actionable" && pendingHodCount > 0 && (
+        <div className="mt-4 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-900">
+          You have <strong>{pendingHodCount}</strong> request
+          {pendingHodCount === 1 ? "" : "s"} awaiting final HOD approval (check{" "}
+          <button
+            type="button"
+            onClick={() => setTab("accepted")}
+            className="font-semibold underline cursor-pointer"
+          >
+            Active &amp; Pending HOD
+          </button>
+          ).
         </div>
       )}
 
@@ -694,7 +837,6 @@ export default function NotificationFeed({ currentUser, onChange }) {
                   return renderRequestRow(item.req);
                 }
 
-                // Grouped Multi-Period Leave Alert Card
                 const requester = feedState.userMap.get(item.requesterId);
                 const isExpanded = Boolean(expandedGroups[item.key]);
                 const dates = [
@@ -729,8 +871,8 @@ export default function NotificationFeed({ currentUser, onChange }) {
                         </div>
                         <p className="mt-0.5 text-xs text-slate-600">
                           {dateRangeLabel} &bull; Click to{" "}
-                          {isExpanded ? "collapse" : "expand"} and claim
-                          individual slots
+                          {isExpanded ? "collapse" : "expand"} and accept or
+                          reject individual slots
                         </p>
                       </div>
                       <span className="shrink-0 text-xs font-semibold text-emerald-800">
@@ -750,42 +892,56 @@ export default function NotificationFeed({ currentUser, onChange }) {
               })}
             </div>
           )
-        ) : feedState.acceptedRequests.length === 0 ? (
+        ) : feedState.activeRequests.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-500">
-            No upcoming accepted substitutions yet.
+            No upcoming accepted or pending-approval substitutions yet.
           </div>
         ) : (
           <div className="space-y-3">
-            {feedState.acceptedRequests.map((req) => {
+            {feedState.activeRequests.map((req) => {
               const isCovering = req.substitute_id === userId;
+              const isAwaitingHod = req.status === "pending_hod";
               const otherUser = feedState.userMap.get(
                 isCovering ? req.requester_id : req.substitute_id
               );
               const tt = feedState.timetableMap.get(req.timetable_id);
               const cutoff = checkTwoHourCutoff(req.date, req.start_period);
-              const isLocked = cutoff.isEmergency;
+              const isLocked = !isAwaitingHod && cutoff.isEmergency;
               const isBusy = busyId === req.id;
 
               return (
                 <div
                   key={req.id}
                   className={`flex flex-col gap-3 rounded-xl border p-4 sm:flex-row sm:items-center sm:justify-between ${
-                    isCovering
-                      ? "border-emerald-200 bg-emerald-50/40"
-                      : "border-amber-200 bg-amber-50/40"
+                    isAwaitingHod
+                      ? "border-indigo-200 bg-indigo-50/40"
+                      : isCovering
+                        ? "border-emerald-200 bg-emerald-50/40"
+                        : "border-amber-200 bg-amber-50/40"
                   }`}
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                          isCovering
-                            ? "bg-emerald-200/80 text-emerald-900"
-                            : "bg-amber-200/80 text-amber-900"
-                        }`}
-                      >
-                        {isCovering ? "Covering" : "Given Away"}
-                      </span>
+                      {req.is_emergency && (
+                        <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white uppercase">
+                          Emergency
+                        </span>
+                      )}
+                      {isAwaitingHod ? (
+                        <span className="rounded-full bg-indigo-200/80 px-2 py-0.5 text-[10px] font-semibold text-indigo-900 uppercase">
+                          Awaiting HOD Approval
+                        </span>
+                      ) : (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                            isCovering
+                              ? "bg-emerald-200/80 text-emerald-900"
+                              : "bg-amber-200/80 text-amber-900"
+                          }`}
+                        >
+                          {isCovering ? "Covering" : "Given Away"}
+                        </span>
+                      )}
                       {req.mode === "swap" && (
                         <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-semibold text-purple-800 uppercase">
                           Swap
@@ -814,6 +970,13 @@ export default function NotificationFeed({ currentUser, onChange }) {
                       <span>{tt?.section || "—"}</span>
                       <span>{tt?.room || "TBD"}</span>
                     </div>
+
+                    {isAwaitingHod && (
+                      <p className="text-[11px] text-indigo-800">
+                        Timetable and swap credits update only after the HOD
+                        approves.
+                      </p>
+                    )}
 
                     {isLocked && (
                       <p className="text-[11px] font-medium text-amber-800">

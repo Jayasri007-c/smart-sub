@@ -72,9 +72,9 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
     [dateStr, startPeriod]
   );
 
-  // Match loading state
+  // Match loading state (always fetch ranked faculty, including for emergency dual routing)
   const [matchState, setMatchState] = useState({
-    loading: !isEmergency,
+    loading: true,
     matches: [],
     zeroMatches: false,
     error: "",
@@ -111,10 +111,8 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
-  // Auto-fetch live ranked matches when modal opens (skip for emergency cutoff)
+  // Auto-fetch live ranked matches when modal opens (including < 2h emergencies)
   useEffect(() => {
-    if (isEmergency) return;
-
     let active = true;
 
     async function fetchMatches() {
@@ -166,11 +164,11 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
     return () => {
       active = false;
     };
-  }, [isEmergency, timetableId, dateStr, startPeriod, duration]);
+  }, [timetableId, dateStr, startPeriod, duration]);
 
   // Load selected colleague's upcoming classes (next 7 days) when Mutual Swap tab is active
   useEffect(() => {
-    if (isEmergency || mode !== "swap" || !selectedFacultyId) return;
+    if (mode !== "swap" || !selectedFacultyId) return;
 
     let active = true;
     const dayMap = buildNextSevenDaysMap();
@@ -256,7 +254,7 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
     return () => {
       active = false;
     };
-  }, [isEmergency, mode, selectedFacultyId]);
+  }, [mode, selectedFacultyId]);
 
   async function handleSplitLab() {
     setSplitMode(true);
@@ -324,6 +322,7 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
         mode: "direct",
         swap_timetable_id: null,
         status: "escalated",
+        is_emergency: isEmergencyFlag || isEmergency,
         handover_note: handoverNote.trim() || null,
         expires_at: null,
       };
@@ -385,6 +384,7 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
         mode: rowMode,
         swap_timetable_id: null,
         status: rowStatus,
+        is_emergency: isEmergency,
         handover_note: handoverNote.trim() || null,
         expires_at: rowExpires,
       });
@@ -443,6 +443,7 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
       mode,
       swap_timetable_id: mode === "swap" ? selectedSwapId : null,
       status: "pending",
+      is_emergency: isEmergency,
       handover_note: handoverNote.trim() || null,
       expires_at: expiresAt,
     };
@@ -457,8 +458,9 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
         return;
       }
 
-      const modeLabel =
-        mode === "direct"
+      const modeLabel = isEmergency
+        ? "Emergency request (routed to faculty + HOD)"
+        : mode === "direct"
           ? "Direct request"
           : mode === "swap"
             ? "Mutual swap request"
@@ -478,14 +480,12 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
   }
 
   const showZeroMatchLabFallback =
-    !isEmergency &&
     !matchState.loading &&
     !matchState.error &&
     matchState.zeroMatches &&
     duration > 1;
 
   const showZeroMatchSingleFallback =
-    !isEmergency &&
     !matchState.loading &&
     !matchState.error &&
     matchState.zeroMatches &&
@@ -516,6 +516,11 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
               {isLab && (
                 <span className="inline-flex items-center rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-semibold text-indigo-800">
                   Lab &bull; {duration} hrs
+                </span>
+              )}
+              {isEmergency && (
+                <span className="inline-flex items-center rounded-full border border-rose-300 bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-800">
+                  Emergency (&lt; 2 hrs)
                 </span>
               )}
             </div>
@@ -610,34 +615,33 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
             </div>
           )}
 
-          {/* 1. 2-Hour Emergency Cutoff */}
+          {/* 1. 2-Hour Emergency Dual-Routing Banner */}
           {isEmergency && (
-            <div className="space-y-4">
-              <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
-                <p className="font-semibold">
-                  2-Hour Cutoff Triggered &mdash; Direct HOD Escalation
-                </p>
-                <p className="mt-1 text-amber-900">
-                  {minutesUntilStart !== null && minutesUntilStart < 0
-                    ? `This class started ${Math.abs(
-                        minutesUntilStart
-                      )} minute(s) ago.`
-                    : `This class starts in ${minutesUntilStart} minute(s) (under the 2-hour cutoff).`}{" "}
-                  Per SVECW rules, peer requests are disabled and this request
-                  routes straight to the HOD.
-                </p>
-              </div>
+            <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-sm text-rose-950">
+              <p className="font-semibold">
+                Emergency (&lt; 2 hrs) &mdash; Dual Routing Active
+              </p>
+              <p className="mt-1 text-rose-900">
+                {minutesUntilStart !== null && minutesUntilStart < 0
+                  ? `This class started ${Math.abs(
+                      minutesUntilStart
+                    )} minute(s) ago.`
+                  : `This class starts in ${minutesUntilStart} minute(s) (under 2 hours).`}{" "}
+                Submitting routes this request simultaneously to the suitable
+                ranked faculty below <strong>and</strong> immediately alerts the
+                HOD dashboard for monitoring, approval, or force-assignment.
+              </p>
             </div>
           )}
 
           {/* 2. Loading / Error States for /api/match */}
-          {!isEmergency && matchState.loading && (
+          {matchState.loading && (
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-500">
               Ranking eligible free faculty...
             </div>
           )}
 
-          {!isEmergency && matchState.error && (
+          {matchState.error && (
             <div
               role="alert"
               className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
@@ -807,9 +811,8 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
             </div>
           )}
 
-          {/* 5. Normal Mode Tabs (matches exist and not emergency) */}
-          {!isEmergency &&
-            !matchState.loading &&
+          {/* 5. Mode Tabs (matches exist — also available for emergency dual routing) */}
+          {!matchState.loading &&
             !matchState.error &&
             !matchState.zeroMatches && (
               <>
@@ -1038,23 +1041,18 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
             Cancel
           </button>
 
-          {isEmergency ? (
+          {showZeroMatchSingleFallback ? (
             <button
               type="button"
               disabled={submitting}
-              onClick={() => handleEscalateFullBlock(true)}
+              onClick={() => handleEscalateFullBlock(isEmergency)}
               className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
             >
-              {submitting ? "Escalating..." : "Emergency — Escalate to HOD"}
-            </button>
-          ) : showZeroMatchSingleFallback ? (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => handleEscalateFullBlock(false)}
-              className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
-            >
-              {submitting ? "Escalating..." : "Escalate to HOD"}
+              {submitting
+                ? "Escalating..."
+                : isEmergency
+                  ? "Emergency — Escalate to HOD"
+                  : "Escalate to HOD"}
             </button>
           ) : showZeroMatchLabFallback ? (
             splitMode && !splitLoading && splitSlots.length > 0 ? (
@@ -1073,20 +1071,40 @@ export default function RequestModal({ slot, requesterId, onClose, onSuccess }) 
             !matchState.loading &&
             !matchState.error &&
             !matchState.zeroMatches && (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={handleSubmitNormalRequest}
-                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
-              >
-                {submitting
-                  ? "Sending..."
-                  : mode === "direct"
-                    ? "Send Direct Request"
-                    : mode === "swap"
-                      ? "Send Swap Request"
-                      : `Broadcast to ${matchState.matches.length} Faculty`}
-              </button>
+              <>
+                {isEmergency && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleEscalateFullBlock(true)}
+                    className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-sm font-semibold text-rose-800 transition hover:bg-rose-100 disabled:opacity-60 cursor-pointer"
+                  >
+                    HOD Only
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleSubmitNormalRequest}
+                  className={`rounded-lg px-4 py-2 text-sm font-semibold text-white shadow-sm transition disabled:opacity-60 cursor-pointer ${
+                    isEmergency
+                      ? "bg-rose-600 hover:bg-rose-700"
+                      : "bg-indigo-600 hover:bg-indigo-700"
+                  }`}
+                >
+                  {submitting
+                    ? "Sending..."
+                    : isEmergency
+                      ? mode === "broadcast"
+                        ? `Send Emergency to ${matchState.matches.length} Faculty + HOD`
+                        : "Send Emergency Request + Alert HOD"
+                      : mode === "direct"
+                        ? "Send Direct Request"
+                        : mode === "swap"
+                          ? "Send Swap Request"
+                          : `Broadcast to ${matchState.matches.length} Faculty`}
+                </button>
+              </>
             )
           )}
         </div>

@@ -73,8 +73,18 @@ CREATE TABLE IF NOT EXISTS substitution_requests (
   mode TEXT NOT NULL CHECK (mode IN ('direct', 'swap', 'broadcast')),
   swap_timetable_id UUID REFERENCES timetables(id) ON DELETE SET NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (
-    status IN ('pending', 'accepted', 'escalated', 'cancelled')
+    status IN (
+      'pending',
+      'pending_hod',
+      'accepted',
+      'escalated',
+      'cancelled',
+      'rejected'
+    )
   ),
+  is_emergency BOOLEAN NOT NULL DEFAULT false,
+  rejected_by UUID[] NOT NULL DEFAULT '{}',
+  rejection_reasons JSONB NOT NULL DEFAULT '{}'::jsonb,
   handover_note TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at TIMESTAMPTZ

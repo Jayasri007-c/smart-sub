@@ -56,8 +56,24 @@ GRANT EXECUTE ON FUNCTION public.current_user_role() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.current_user_section() TO authenticated;
 
 -- ============================================================================
--- 2. Enable RLS on All Core Tables
+-- 2. Enable RLS & Grant Table Privileges (authenticated + service_role)
+--    RLS policies govern rows for `authenticated`; `service_role` bypasses
+--    RLS for server routes (/api/match, /api/escalate). `anon` stays blocked.
 -- ============================================================================
+
+GRANT USAGE ON SCHEMA public TO authenticated, service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON TABLE
+    public.users,
+    public.timetables,
+    public.leaves,
+    public.unavailability,
+    public.substitution_requests,
+    public.credit_ledger
+  TO service_role, authenticated;
+
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
 
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.timetables ENABLE ROW LEVEL SECURITY;
@@ -185,6 +201,7 @@ CREATE POLICY "sub_requests_select_faculty"
       requester_id = public.current_user_id()
       OR substitute_id = public.current_user_id()
       OR mode = 'broadcast'
+      OR (is_emergency = true AND status IN ('pending', 'pending_hod'))
     )
   );
 
