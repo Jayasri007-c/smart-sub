@@ -65,15 +65,23 @@ function buildAffectedClasses(timetables, startStr, endStr) {
 }
 
 export default function LeaveModal({ facultyId, onClose, onSuccess }) {
-  const todayIso = useMemo(() => toLocalISODate(new Date()), []);
-  const defaultTomorrowIso = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return toLocalISODate(d);
-  }, []);
+  const [todayIso, setTodayIso] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
 
-  const [startDate, setStartDate] = useState(defaultTomorrowIso);
-  const [endDate, setEndDate] = useState(defaultTomorrowIso);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const now = new Date();
+      const today = toLocalISODate(now);
+      const tomorrow = new Date(now);
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowIso = toLocalISODate(tomorrow);
+      setTodayIso(today);
+      setStartDate((prev) => prev || tomorrowIso);
+      setEndDate((prev) => prev || tomorrowIso);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
   const [reason, setReason] = useState("");
 
   // Loaded faculty timetables & colleagues for direct match dropdown

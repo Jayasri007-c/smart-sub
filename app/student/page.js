@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import TimetableGrid from "@/components/TimetableGrid";
@@ -64,7 +64,14 @@ export default function StudentDashboardPage() {
   const user = useSessionUser();
 
   const [weekOffset, setWeekOffset] = useState(0);
-  const weekInfo = useMemo(() => buildWeekInfo(weekOffset), [weekOffset]);
+  const [weekInfo, setWeekInfo] = useState(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setWeekInfo(buildWeekInfo(weekOffset));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [weekOffset]);
 
   const [dataState, setDataState] = useState({
     loading: true,
@@ -85,7 +92,7 @@ export default function StudentDashboardPage() {
 
   const loadSchedule = useCallback(
     async ({ silent = false } = {}) => {
-      if (!user || user.role !== "student") return;
+      if (!user || user.role !== "student" || !weekInfo) return;
 
       if (!silent) {
         setDataState((prev) => ({ ...prev, loading: true, dbError: "" }));
@@ -200,18 +207,18 @@ export default function StudentDashboardPage() {
         }));
       }
     },
-    [user, weekInfo.startIso, weekInfo.endIso]
+    [user, weekInfo]
   );
 
   useEffect(() => {
-    if (!user || user.role !== "student") return;
+    if (!user || user.role !== "student" || !weekInfo) return;
 
     const timer = setTimeout(() => {
       loadSchedule();
     }, 0);
 
     return () => clearTimeout(timer);
-  }, [user, loadSchedule]);
+  }, [user, weekInfo, loadSchedule]);
 
   // Subscribe to Supabase Realtime updates on substitution_requests and timetables
   useEffect(() => {
@@ -312,7 +319,7 @@ export default function StudentDashboardPage() {
                         : "Selected Week"}
                 </div>
                 <div className="text-sm font-semibold text-slate-900">
-                  {weekInfo.label}
+                  {weekInfo ? weekInfo.label : "Loading week..."}
                 </div>
               </div>
               <button
@@ -378,7 +385,7 @@ export default function StudentDashboardPage() {
               entries={dataState.entries}
               substitutions={dataState.substitutions}
               viewMode="student"
-              weekDates={weekInfo.dayDateLabels}
+              weekDates={weekInfo?.dayDateLabels || null}
             />
             <p className="mt-3 text-xs text-slate-500">
               {activeSubCount === 0

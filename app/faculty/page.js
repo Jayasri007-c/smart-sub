@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import TimetableGrid from "@/components/TimetableGrid";
@@ -95,7 +95,14 @@ export default function FacultyDashboardPage() {
   const user = useSessionUser();
 
   const [weekOffset, setWeekOffset] = useState(0);
-  const weekInfo = useMemo(() => buildWeekInfo(weekOffset), [weekOffset]);
+  const [weekInfo, setWeekInfo] = useState(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setWeekInfo(buildWeekInfo(weekOffset));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [weekOffset]);
 
   const [modalSlot, setModalSlot] = useState(null);
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
@@ -122,7 +129,7 @@ export default function FacultyDashboardPage() {
 
   const loadDashboard = useCallback(
     async ({ silent = false } = {}) => {
-      if (!user || user.role !== "faculty") return;
+      if (!user || user.role !== "faculty" || !weekInfo) return;
 
       if (!silent) {
         setDataState((prev) => ({ ...prev, loading: true, dbError: "" }));
@@ -276,18 +283,18 @@ export default function FacultyDashboardPage() {
         }));
       }
     },
-    [user, weekInfo.startIso, weekInfo.endIso]
+    [user, weekInfo]
   );
 
   useEffect(() => {
-    if (!user || user.role !== "faculty") return;
+    if (!user || user.role !== "faculty" || !weekInfo) return;
 
     const timer = setTimeout(() => {
       loadDashboard();
     }, 0);
 
     return () => clearTimeout(timer);
-  }, [user, loadDashboard]);
+  }, [user, weekInfo, loadDashboard]);
 
   // Realtime sync on substitution_requests and timetables
   useEffect(() => {
@@ -331,7 +338,8 @@ export default function FacultyDashboardPage() {
       return;
     }
 
-    const isoDate = weekInfo.dayIsoDates[slot.day_of_week];
+    const isoDate = weekInfo?.dayIsoDates?.[slot.day_of_week];
+    if (!isoDate) return;
     setToast(null);
     setModalSlot({
       ...slot,
@@ -487,7 +495,7 @@ export default function FacultyDashboardPage() {
                         : "Selected Week"}
                 </div>
                 <div className="text-sm font-semibold text-slate-900">
-                  {weekInfo.label}
+                  {weekInfo ? weekInfo.label : "Loading week..."}
                 </div>
               </div>
               <button
@@ -563,7 +571,7 @@ export default function FacultyDashboardPage() {
             substitutions={dataState.givenAwaySubs}
             viewMode="faculty"
             onSelectPeriod={handleSelectPeriod}
-            weekDates={weekInfo.dayDateLabels}
+            weekDates={weekInfo?.dayDateLabels || null}
           />
         )}
 

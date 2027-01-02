@@ -47,7 +47,14 @@ function formatExpiryLabel(isoStr) {
 
 export default function NotificationFeed({ currentUser, onChange }) {
   const userId = currentUser?.id;
-  const todayIso = useMemo(() => toLocalISODate(new Date()), []);
+  const [todayIso, setTodayIso] = useState("");
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setTodayIso(toLocalISODate(new Date()));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
 
   const [tab, setTab] = useState("actionable");
   const [expandedGroups, setExpandedGroups] = useState({});
@@ -68,7 +75,7 @@ export default function NotificationFeed({ currentUser, onChange }) {
 
   const loadFeed = useCallback(
     async ({ silent = false } = {}) => {
-      if (!userId) return;
+      if (!userId || !todayIso) return;
       if (!silent) {
         setFeedState((prev) => ({ ...prev, loading: true, error: "" }));
       }

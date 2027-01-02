@@ -25,9 +25,17 @@ function formatDisplayDate(dateStr) {
 }
 
 export default function AvailabilityManager({ facultyId }) {
-  const todayIso = useMemo(() => toLocalISODate(new Date()), []);
+  const [todayIso, setTodayIso] = useState("");
+  const [date, setDate] = useState("");
 
-  const [date, setDate] = useState(todayIso);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const iso = toLocalISODate(new Date());
+      setTodayIso(iso);
+      setDate((prev) => prev || iso);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
   const [period, setPeriod] = useState("all");
   const [reason, setReason] = useState("");
   const [saving, setSaving] = useState(false);
@@ -41,7 +49,7 @@ export default function AvailabilityManager({ facultyId }) {
   });
 
   const loadUnavailability = useCallback(async () => {
-    if (!facultyId) return;
+    if (!facultyId || !todayIso) return;
     try {
       const { data, error: fetchError } = await supabase
         .from("unavailability")
